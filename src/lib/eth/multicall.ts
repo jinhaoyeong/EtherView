@@ -2,7 +2,7 @@ import { Interface, formatUnits } from 'ethers'
 
 const MULTICALL2_ADDRESS = '0x5BA1e12693Dc8F9c48aAD8770482f4739bEeD696'
 const RPC_TIMEOUT_MS = 8_000
-const FALLBACK_CONCURRENCY = 8
+const FALLBACK_CONCURRENCY = 3
 
 const MULTICALL2_ABI = [
   'function tryAggregate(bool requireSuccess, tuple(address target, bytes callData)[] calls) public returns (tuple(bool success, bytes returnData)[] returnData)'
@@ -27,18 +27,27 @@ function rpcUrls(): string[] {
 }
 
 async function rpcCall(url: string, to: string, data: string): Promise<string> {
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_call', params: [{ to, data }, 'latest'] }),
-    signal: AbortSignal.timeout(RPC_TIMEOUT_MS),
-  })
-  if (!response.ok) throw new Error(`RPC ${response.status}`)
-  const payload = await response.json() as { error?: unknown; result?: unknown }
-  if (payload.error || typeof payload.result !== 'string' || !/^0x[0-9a-fA-F]*$/.test(payload.result) || payload.result === '0x') {
-    throw new Error('RPC eth_call returned no data')
+  let lastError: unknown
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_call', params: [{ to, data }, 'latest'] }),
+        signal: AbortSignal.timeout(RPC_TIMEOUT_MS),
+      })
+      if (!response.ok) throw new Error(`RPC ${response.status}`)
+      const payload = await response.json() as { error?: unknown; result?: unknown }
+      if (payload.error || typeof payload.result !== 'string' || !/^0x[0-9a-fA-F]*$/.test(payload.result) || payload.result === '0x') {
+        throw new Error('RPC eth_call returned no data')
+      }
+      return payload.result
+    } catch (error) {
+      lastError = error
+      if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)))
+    }
   }
-  return payload.result
+  throw lastError instanceof Error ? lastError : new Error('Ethereum RPC providers are unavailable')
 }
 
 async function firstSuccessfulCall(to: string, data: string): Promise<string> {

@@ -358,6 +358,8 @@ export class WalletAPI {
                 .then(data => {
                   if (!data || data.status !== '1' || !Array.isArray(data.result)) return -1;
                   allTransactions = allTransactions.concat(data.result);
+                  // A partial history page is not the end of the wallet's transfers.
+                  if (data.partial && data.result.length < offset) return -1;
                   return data.result.length;
                 })
                 .catch(() => -1);

@@ -413,7 +413,7 @@ export class PriceCache {
     if (missing.length === 0) return result;
 
     const chunks: string[][] = [];
-    const batchSize = 90;
+    const batchSize = 30;
     for (let i = 0; i < missing.length; i += batchSize) {
       chunks.push(missing.slice(i, i + batchSize));
     }

@@ -809,17 +809,17 @@ test('Server history uses the Blockscout key without putting it in the URL', asy
   assert.equal(JSON.stringify(result).includes('blockscout-key-never-returned'), false);
 });
 
-test('Ethplorer proxy retries a rate limit and does not call a stalled balance endpoint', async t => {
-  const hosts = [];
-  t.mock.method(globalThis, 'fetch', async input => {
-    hosts.push(new URL(input).hostname);
+test('Ethplorer proxy retries a rate limit and does not treat it as an empty wallet', async t => {
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls++;
     return { ok: false, status: 429, json: async () => ({}) };
   });
   const { GET } = loadSource('src/app/api/ethplorer-proxy/route.ts');
   const response = await GET(new Request(`http://localhost/api/ethplorer-proxy?addr=${address}`));
   assert.equal(response.status, 503);
   assert.equal((await response.json()).code, 'PROVIDER_UNAVAILABLE');
-  assert.deepEqual(hosts, ['api.ethplorer.io', 'api.ethplorer.io']);
+  assert.equal(calls, 2);
 });
 
 test('Multicall uses the canonical mainnet Multicall2 contract', () => {

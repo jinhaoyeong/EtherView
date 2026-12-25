@@ -313,26 +313,34 @@ class DexscreenerProvider {
     return [];
   }
 
-  private async fetchTokenBatch(addresses: string[]): Promise<DexPair[]> {
+  private async fetchTokenBatch(addresses: string[]): Promise<DexPair[] | null> {
     const ok = await this.checkRateLimit();
-    if (!ok) return [];
-    this.requestCount++;
-    const response = await fetch(
-      `${this.TOKENS_URL}/${addresses.join(',')}`,
-      {
-        method: 'GET',
-        headers: {
-          'Accept': 'application/json',
-          'User-Agent': 'EtherView/1.0'
-        },
-        signal: AbortSignal.timeout(8000)
+    if (!ok) return null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      this.requestCount++;
+      const response = await fetch(
+        `${this.TOKENS_URL}/${addresses.join(',')}`,
+        {
+          method: 'GET',
+          headers: {
+            'Accept': 'application/json',
+            'User-Agent': 'EtherView/1.0'
+          },
+          signal: AbortSignal.timeout(8000)
+        }
+      );
+      if (response.status === 429 && attempt === 0) {
+        await new Promise(resolve => setTimeout(resolve, 1200));
+        continue;
       }
-    );
-    if (!response.ok) {
-      if (response.status === 429) this.blockedUntil = Date.now() + 20_000;
-      return [];
+      if (!response.ok) {
+        if (response.status === 429) this.blockedUntil = Date.now() + 20_000;
+        return null;
+      }
+      return this.pairsFromPayload(await response.json());
     }
-    return this.pairsFromPayload(await response.json());
+    this.blockedUntil = Date.now() + 20_000;
+    return null;
   }
 
   /**
@@ -369,12 +377,14 @@ class DexscreenerProvider {
       if (this.isBlocked()) break;
       const batch = missing.slice(i, i + this.TOKEN_BATCH_SIZE);
       console.log(`🔄 Processing Dexscreener token batch ${Math.floor(i / this.TOKEN_BATCH_SIZE) + 1}/${Math.ceil(missing.length / this.TOKEN_BATCH_SIZE)}`);
-      let pairs: DexPair[] = [];
+      let pairs: DexPair[] | null = null;
       try {
         pairs = await this.fetchTokenBatch(batch);
       } catch {
-        pairs = [];
+        pairs = null;
       }
+      // A failed provider call is not evidence that these tokens have no quote.
+      if (!pairs) continue;
 
       let priced = 0;
       for (const address of batch) {

@@ -68,7 +68,7 @@ const nativeAddress = "0x0000000000000000000000000000000000000000";
 function bounded<T>(
   promise: Promise<T>,
   signal: AbortSignal,
-  milliseconds = 35_000,
+  milliseconds = 45_000,
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     let finished = false;

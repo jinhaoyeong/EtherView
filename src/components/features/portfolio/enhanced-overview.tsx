@@ -148,8 +148,18 @@ async function loadPortfolio(
     const balance = Number(token.balance);
     const price = Number(token.priceUSD);
     if (!Number.isFinite(balance) || balance <= 0) continue;
+    const liquidity = Number(token.liquidityUSD);
+    const quoteUnsupported =
+      !isWhitelisted(contract) &&
+      Number.isFinite(liquidity) &&
+      liquidity > 0 &&
+      Number.isFinite(balance * price) &&
+      balance * price > liquidity * 20;
     const hasPrice =
-      Number.isFinite(price) && price > 0 && Number.isFinite(balance * price);
+      Number.isFinite(price) &&
+      price > 0 &&
+      Number.isFinite(balance * price) &&
+      !quoteUnsupported;
     const normalized: Token = {
       address: contract,
       symbol:

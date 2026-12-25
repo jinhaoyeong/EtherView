@@ -8,9 +8,9 @@ import { dexscreenerProvider } from '@/lib/providers/dexscreener'
 type ProviderHealth = { cooldownUntil: number }
 const health: Record<string, ProviderHealth> = {}
 const wlCache: Map<string, { usd: number; source: string; ts: number; confidence: number }> = new Map()
-const tokenCache: Map<string, { usd: number; source: string; ts: number; confidence: number }> = new Map()
+const tokenCache: Map<string, { usd: number; source: string; ts: number; confidence: number; liquidityUsd?: number }> = new Map()
 const tokenMissUntil = new Map<string, number>()
-const tokenInflight = new Map<string, Promise<Record<string, { usd: number; source: string; confidence?: number }>>>()
+const tokenInflight = new Map<string, Promise<Record<string, { usd: number; source: string; confidence?: number; liquidityUsd?: number }>>>()
 let ethQuote: { usd: number; source: string; timestamp: number } | null = null
 let ethRequest: Promise<{ usd: number; source: string } | null> | null = null
 
@@ -106,8 +106,8 @@ async function fetchFromCMC(addresses: string[]): Promise<Record<string, { usd: 
 }
 
 // Helper function to fetch from Dexscreener using new provider
-async function fetchFromDexscreener(addresses: string[]): Promise<Record<string, { usd: number; source: string; confidence: number }>> {
-  const result: Record<string, { usd: number; source: string; confidence: number }> = {}
+async function fetchFromDexscreener(addresses: string[]): Promise<Record<string, { usd: number; source: string; confidence: number; liquidityUsd?: number }>> {
+  const result: Record<string, { usd: number; source: string; confidence: number; liquidityUsd?: number }> = {}
 
   // Use the new Dexscreener provider for batch processing
   const dexPrices = await dexscreenerProvider.getBatchTokenPrices(addresses)
@@ -116,7 +116,8 @@ async function fetchFromDexscreener(addresses: string[]): Promise<Record<string,
     result[address.toLowerCase()] = {
       usd: priceInfo.price,
       source: 'dexscreener',
-      confidence: priceInfo.confidence
+      confidence: priceInfo.confidence,
+      liquidityUsd: priceInfo.liquidityUsd
     }
   })
 
@@ -187,7 +188,7 @@ export async function GET(req: NextRequest) {
       if (pending) return NextResponse.json(await pending, { status: 200 })
 
       const work = (async () => {
-      const result: Record<string, { usd: number; source: string; confidence?: number }> = {}
+      const result: Record<string, { usd: number; source: string; confidence?: number; liquidityUsd?: number }> = {}
 
       // Use cache first to avoid rate limits
       const now = Date.now()
@@ -198,7 +199,7 @@ export async function GET(req: NextRequest) {
         if (cached) {
           const ttl = cached.source === 'cmc' ? 10 * 60 * 1000 : 5 * 60 * 1000
           if (now - cached.ts < ttl && cached.usd > 0) {
-            result[key] = { usd: cached.usd, source: cached.source, confidence: cached.confidence }
+            result[key] = { usd: cached.usd, source: cached.source, confidence: cached.confidence, liquidityUsd: cached.liquidityUsd }
             continue
           }
         }
@@ -250,7 +251,8 @@ export async function GET(req: NextRequest) {
               result[key] = {
                 usd: data.usd,
                 source: data.source,
-                confidence: newConfidence
+                confidence: newConfidence,
+                liquidityUsd: 'liquidityUsd' in data && typeof data.liquidityUsd === 'number' ? data.liquidityUsd : undefined
               }
             }
           })
@@ -283,7 +285,8 @@ export async function GET(req: NextRequest) {
                 result[address.toLowerCase()] = {
                   usd: priceInfo.price,
                   source: 'dexscreener',
-                  confidence: priceInfo.confidence
+                  confidence: priceInfo.confidence,
+                  liquidityUsd: priceInfo.liquidityUsd
                 }
               }
             })
@@ -366,7 +369,8 @@ export async function GET(req: NextRequest) {
             usd: r.usd,
             source: r.source,
             ts: now,
-            confidence: r.confidence || 0.7
+            confidence: r.confidence || 0.7,
+            liquidityUsd: r.liquidityUsd
           })
           tokenMissUntil.delete(key)
         } else {

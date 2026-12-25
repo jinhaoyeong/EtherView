@@ -14,6 +14,7 @@ export interface TokenPrice {
   confidence: number;
   lastUpdated: number;
   expiresAt: number;
+  liquidityUSD?: number;
 }
 
 export interface ProviderInfo {
@@ -438,6 +439,7 @@ export class PriceCache {
                   confidence: typeof entry?.confidence === 'number' ? entry.confidence : 0.5,
                   lastUpdated: now,
                   expiresAt: now + ttl,
+                  liquidityUSD: typeof entry?.liquidityUsd === 'number' && entry.liquidityUsd > 0 ? entry.liquidityUsd : undefined,
                 }
               )
               result[addr.toLowerCase()] = p

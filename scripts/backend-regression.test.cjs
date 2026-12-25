@@ -809,32 +809,17 @@ test('Server history uses the Blockscout key without putting it in the URL', asy
   assert.equal(JSON.stringify(result).includes('blockscout-key-never-returned'), false);
 });
 
-test('Ethplorer proxy falls back to authenticated Blockscout balances after a rate limit', async t => {
-  const previous = process.env.BLOCKSCOUT_API_KEY;
-  process.env.BLOCKSCOUT_API_KEY = 'blockscout-key-never-returned';
-  t.after(() => { if (previous === undefined) delete process.env.BLOCKSCOUT_API_KEY; else process.env.BLOCKSCOUT_API_KEY = previous; });
+test('Ethplorer proxy retries a rate limit and does not call a stalled balance endpoint', async t => {
   const hosts = [];
-  t.mock.method(globalThis, 'fetch', async (input, options) => {
-    const url = new URL(input);
-    hosts.push(url.hostname);
-    if (url.hostname === 'api.ethplorer.io') return { ok: false, status: 429, json: async () => ({}) };
-    assert.equal(url.origin, 'https://api.blockscout.com');
-    assert.equal(url.pathname, '/v2/api');
-    assert.equal(url.searchParams.get('action'), 'tokenlist');
-    assert.equal(options.headers.Authorization, 'Bearer blockscout-key-never-returned');
-    assert.equal(url.searchParams.has('apikey'), false);
-    return { ok: true, json: async () => ({ status: '1', result: [{ balance: '2500000', contractAddress: usdc, decimals: '6', symbol: 'USDC', name: 'USD Coin', type: 'ERC-20' }] }) };
+  t.mock.method(globalThis, 'fetch', async input => {
+    hosts.push(new URL(input).hostname);
+    return { ok: false, status: 429, json: async () => ({}) };
   });
   const { GET } = loadSource('src/app/api/ethplorer-proxy/route.ts');
   const response = await GET(new Request(`http://localhost/api/ethplorer-proxy?addr=${address}`));
-  assert.equal(response.status, 200);
-  const body = await response.json();
-  assert.equal(body.source, 'blockscout');
-  assert.equal(body.tokens.length, 1);
-  assert.equal(body.tokens[0].symbol, 'USDC');
-  assert.equal(body.tokens[0].amount, 2.5);
-  assert.deepEqual(hosts, ['api.ethplorer.io', 'api.ethplorer.io', 'api.blockscout.com']);
-  assert.equal(JSON.stringify(body).includes('blockscout-key-never-returned'), false);
+  assert.equal(response.status, 503);
+  assert.equal((await response.json()).code, 'PROVIDER_UNAVAILABLE');
+  assert.deepEqual(hosts, ['api.ethplorer.io', 'api.ethplorer.io']);
 });
 
 test('Multicall uses the canonical mainnet Multicall2 contract', () => {
@@ -908,7 +893,8 @@ test('Dexscreener batch pricing uses the tokens endpoint and keeps Ethereum base
 test('Portfolio discovery waits for token history instead of painting a partial Ethplorer list', () => {
   const source = fs.readFileSync(path.join(root, 'src/lib/api/wallet.ts'), 'utf8');
   assert.match(source, /AbortSignal\.timeout\(20000\)/);
-  assert.match(source, /withTimeout\(fastP, 28000\)/);
+  assert.match(source, /withTimeout\(fastP, 35000\)/);
+  assert.match(source, /const maxPages = 10/);
   assert.match(source, /complete: !historyTimedOut/);
   assert.match(source, /rawValue > liquidityUSD \* 20/);
 });

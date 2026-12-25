@@ -338,8 +338,8 @@ export class WalletAPI {
 
       try {
         const offset = 100;
-        const maxPages = 3;
-        const maxRecords = 300;
+        const maxPages = 10;
+        const maxRecords = 1000;
         const batchSize = 3;
         const loadHistory = async () => {
           allTransactions = [];
@@ -537,7 +537,7 @@ export class WalletAPI {
   static async getAllTokensEthplorer(address: string): Promise<any[]> {
     try {
       const origin = typeof window !== 'undefined' ? window.location.origin : WalletAPI.getBaseURL();
-      const res = await fetch(`${origin}/api/ethplorer-proxy?addr=${address}`, { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(30000) });
+      const res = await fetch(`${origin}/api/ethplorer-proxy?addr=${address}`, { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(12000) });
       if (!res.ok) return [];
       const json = await res.json();
       const data: any[] = Array.isArray(json?.tokens) ? json.tokens : [];
@@ -636,8 +636,8 @@ export class WalletAPI {
 
         const initialResults = await Promise.allSettled([
           withTimeout(debankP, 12000),
-          withTimeout(ethplorerP, 30000),
-          withTimeout(fastP, 28000),
+          withTimeout(ethplorerP, 12000),
+          withTimeout(fastP, 35000),
           withTimeout(zapperP, 12000),
           withTimeout(covalentP, 12000)
         ]);

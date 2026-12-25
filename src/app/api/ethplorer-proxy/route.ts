@@ -60,60 +60,6 @@ async function fetchEthplorer(addr: string): Promise<TokenRow[] | null> {
   return null
 }
 
-async function fetchBlockscoutTokens(addr: string): Promise<TokenRow[] | null> {
-  const apiKey = process.env.BLOCKSCOUT_API_KEY || ''
-  if (!apiKey) return null
-  const url = new URL('https://api.blockscout.com/v2/api')
-  url.searchParams.set('chain_id', '1')
-  url.searchParams.set('module', 'account')
-  url.searchParams.set('action', 'tokenlist')
-  url.searchParams.set('address', addr)
-  // This endpoint sometimes stalls from the Worker and succeeds on a second try.
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const res = await fetch(url, {
-        headers: {
-          Accept: 'application/json',
-          'User-Agent': 'EtherView/1.0',
-          Authorization: `Bearer ${apiKey}`,
-        },
-        signal: AbortSignal.timeout(12000),
-        cache: 'no-store',
-      })
-      if (!res.ok) continue
-      const json = await res.json()
-      const body = asRecord(json)
-      const items = Array.isArray(body?.result) ? body.result : []
-      const tokens: TokenRow[] = []
-      for (const item of items) {
-        const row = asRecord(item)
-        const address = typeof row?.contractAddress === 'string' ? row.contractAddress.toLowerCase() : ''
-        if (!isEthereumAddress(address)) continue
-        if (typeof row?.type === 'string' && row.type !== 'ERC-20') continue
-        const parsedDecimals = Number(row?.decimals ?? 18)
-        const decimals = Number.isInteger(parsedDecimals) && parsedDecimals >= 0 && parsedDecimals <= 255 ? parsedDecimals : 18
-        const raw = typeof row?.balance === 'string' || typeof row?.balance === 'number' ? String(row.balance) : ''
-        if (!/^\d+$/.test(raw)) continue
-        const amount = Number(raw) / Math.pow(10, decimals)
-        if (!Number.isFinite(amount) || amount <= 0) continue
-        tokens.push({
-          id: address,
-          address,
-          symbol: typeof row?.symbol === 'string' && row.symbol ? row.symbol : 'UNKNOWN',
-          name: typeof row?.name === 'string' && row.name ? row.name : (typeof row?.symbol === 'string' ? row.symbol : 'Unknown Token'),
-          decimals,
-          amount,
-          price: 0,
-        })
-      }
-      if (tokens.length > 0) return tokens
-    } catch {
-      // Retry a stalled token-list read once before reporting the provider unavailable.
-    }
-  }
-  return null
-}
-
 export async function GET(req: NextRequest) {
   try {
     const { searchParams } = new URL(req.url)
@@ -124,9 +70,6 @@ export async function GET(req: NextRequest) {
 
     const ethplorer = await fetchEthplorer(addr)
     if (ethplorer && ethplorer.length > 0) return NextResponse.json({ tokens: ethplorer, source: 'ethplorer' })
-
-    const blockscout = await fetchBlockscoutTokens(addr)
-    if (blockscout && blockscout.length > 0) return NextResponse.json({ tokens: blockscout, source: 'blockscout' })
 
     return NextResponse.json({ error: 'Token provider is unavailable', code: 'PROVIDER_UNAVAILABLE' }, { status: 503 })
   } catch {

@@ -9,9 +9,9 @@ import { isEthereumAddress } from './request-validation';
  */
 const PUBLIC_ORIGIN = 'https://eth.blockscout.com';
 const AUTH_ORIGIN = 'https://api.blockscout.com';
-const MAX_RECORDS = 300;
-const MAX_PAGES = 6;
-const TOTAL_TIMEOUT_MS = 20_000;
+const MAX_RECORDS = 1000;
+const MAX_PAGES = 10;
+const TOTAL_TIMEOUT_MS = 25_000;
 const PAGE_TIMEOUT_MS = 8_000;
 const CURSOR_KEYS = new Set(['block_number', 'index', 'items_count', 'batch_log_index', 'batch_block_hash', 'batch_transaction_hash', 'index_in_batch']);
 type RecordData = Record<string, unknown>;

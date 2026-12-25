@@ -65,9 +65,9 @@ async function fetchBlockscoutTokens(addr: string): Promise<TokenRow[] | null> {
   if (!apiKey) return null
   const tokens: TokenRow[] = []
   let next: URLSearchParams | null = null
+  let lastStatus = 0
   for (let page = 0; page < 8; page++) {
-    const url = new URL(`/1/api/v2/addresses/${addr}/tokens`, 'https://api.blockscout.com')
-    url.searchParams.set('type', 'ERC-20')
+    const url = new URL(`/1/api/v2/addresses/${addr}/token-balances`, 'https://api.blockscout.com')
     if (next) {
       for (const [key, value] of next) url.searchParams.set(key, value)
     }
@@ -77,12 +77,16 @@ async function fetchBlockscoutTokens(addr: string): Promise<TokenRow[] | null> {
         'User-Agent': 'EtherView/1.0',
         Authorization: `Bearer ${apiKey}`,
       },
-      signal: AbortSignal.timeout(6000),
+      signal: AbortSignal.timeout(15000),
       cache: 'no-store',
     })
-    if (!res.ok) return tokens.length > 0 ? tokens : null
-    const body = asRecord(await res.json())
-    const items = Array.isArray(body?.items) ? body.items : []
+    if (!res.ok) {
+      lastStatus = res.status
+      return tokens.length > 0 ? tokens : null
+    }
+    const json = await res.json()
+    const body = asRecord(json)
+    const items = Array.isArray(json) ? json : (Array.isArray(body?.items) ? body.items : [])
     for (const item of items) {
       const row = asRecord(item)
       const token = asRecord(row?.token)

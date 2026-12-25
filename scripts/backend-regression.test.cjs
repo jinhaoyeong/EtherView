@@ -819,9 +819,10 @@ test('Ethplorer proxy falls back to authenticated Blockscout balances after a ra
     hosts.push(url.hostname);
     if (url.hostname === 'api.ethplorer.io') return { ok: false, status: 429, json: async () => ({}) };
     assert.equal(url.origin, 'https://api.blockscout.com');
+    assert.equal(url.pathname, `/1/api/v2/addresses/${address}/token-balances`);
     assert.equal(options.headers.Authorization, 'Bearer blockscout-key-never-returned');
     assert.equal(url.searchParams.has('apikey'), false);
-    return { ok: true, json: async () => ({ items: [{ value: '2500000', token: { address_hash: usdc, decimals: '6', symbol: 'USDC', name: 'USD Coin', type: 'ERC-20', exchange_rate: '1' } }], next_page_params: null }) };
+    return { ok: true, json: async () => ([{ value: '2500000', token: { address_hash: usdc, decimals: '6', symbol: 'USDC', name: 'USD Coin', type: 'ERC-20', exchange_rate: '1' } }]) };
   });
   const { GET } = loadSource('src/app/api/ethplorer-proxy/route.ts');
   const response = await GET(new Request(`http://localhost/api/ethplorer-proxy?addr=${address}`));

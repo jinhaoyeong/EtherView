@@ -791,6 +791,50 @@ test('A public Etherscan environment name is not used as the server key', async 
   assert.equal(JSON.stringify(await response.json()).includes('public-key-must-not-be-used'), false);
 });
 
+test('Server history uses the Blockscout key without putting it in the URL', async t => {
+  const previous = process.env.BLOCKSCOUT_API_KEY;
+  process.env.BLOCKSCOUT_API_KEY = 'blockscout-key-never-returned';
+  t.after(() => { if (previous === undefined) delete process.env.BLOCKSCOUT_API_KEY; else process.env.BLOCKSCOUT_API_KEY = previous; });
+  t.mock.method(globalThis, 'fetch', async (input, options) => {
+    const url = new URL(input);
+    assert.equal(url.origin, 'https://api.blockscout.com');
+    assert.equal(url.pathname, `/1/api/v2/addresses/${address}/transactions`);
+    assert.equal(url.searchParams.has('apikey'), false);
+    assert.equal(options.headers.Authorization, 'Bearer blockscout-key-never-returned');
+    return { ok: true, json: async () => ({ items: [], next_page_params: null }) };
+  });
+  const { fetchPublicHistory } = loadSource('src/lib/api/public-history.ts');
+  const result = await fetchPublicHistory(new URLSearchParams({ action: 'txlist', address }));
+  assert.equal(result.result.length, 0);
+  assert.equal(JSON.stringify(result).includes('blockscout-key-never-returned'), false);
+});
+
+test('Ethplorer proxy falls back to authenticated Blockscout balances after a rate limit', async t => {
+  const previous = process.env.BLOCKSCOUT_API_KEY;
+  process.env.BLOCKSCOUT_API_KEY = 'blockscout-key-never-returned';
+  t.after(() => { if (previous === undefined) delete process.env.BLOCKSCOUT_API_KEY; else process.env.BLOCKSCOUT_API_KEY = previous; });
+  const hosts = [];
+  t.mock.method(globalThis, 'fetch', async (input, options) => {
+    const url = new URL(input);
+    hosts.push(url.hostname);
+    if (url.hostname === 'api.ethplorer.io') return { ok: false, status: 429, json: async () => ({}) };
+    assert.equal(url.origin, 'https://api.blockscout.com');
+    assert.equal(options.headers.Authorization, 'Bearer blockscout-key-never-returned');
+    assert.equal(url.searchParams.has('apikey'), false);
+    return { ok: true, json: async () => ({ items: [{ value: '2500000', token: { address_hash: usdc, decimals: '6', symbol: 'USDC', name: 'USD Coin', type: 'ERC-20', exchange_rate: '1' } }], next_page_params: null }) };
+  });
+  const { GET } = loadSource('src/app/api/ethplorer-proxy/route.ts');
+  const response = await GET(new Request(`http://localhost/api/ethplorer-proxy?addr=${address}`));
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.source, 'blockscout');
+  assert.equal(body.tokens.length, 1);
+  assert.equal(body.tokens[0].symbol, 'USDC');
+  assert.equal(body.tokens[0].amount, 2.5);
+  assert.deepEqual(hosts, ['api.ethplorer.io', 'api.ethplorer.io', 'api.blockscout.com']);
+  assert.equal(JSON.stringify(body).includes('blockscout-key-never-returned'), false);
+});
+
 test('Multicall uses the canonical mainnet Multicall2 contract', () => {
   const { MULTICALL_ADDRESS } = loadSource('src/lib/eth/multicall.ts');
   assert.equal(MULTICALL_ADDRESS.toLowerCase(), '0x5ba1e12693dc8f9c48aad8770482f4739beed696');

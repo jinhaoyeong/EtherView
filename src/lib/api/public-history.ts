@@ -7,10 +7,11 @@ import { isEthereumAddress } from './request-validation';
  *
  * https://github.com/blockscout/blockscout-api-v2-swagger/blob/main/swagger.yaml
  */
-const ORIGIN = 'https://eth.blockscout.com';
-const MAX_RECORDS = 300;
-const MAX_PAGES = 6;
-const TOTAL_TIMEOUT_MS = 20_000;
+const PUBLIC_ORIGIN = 'https://eth.blockscout.com';
+const AUTH_ORIGIN = 'https://api.blockscout.com';
+const MAX_RECORDS = 1000;
+const MAX_PAGES = 10;
+const TOTAL_TIMEOUT_MS = 25_000;
 const PAGE_TIMEOUT_MS = 8_000;
 const CURSOR_KEYS = new Set(['block_number', 'index', 'items_count', 'batch_log_index', 'batch_block_hash', 'batch_transaction_hash', 'index_in_batch']);
 type RecordData = Record<string, unknown>;
@@ -108,14 +109,31 @@ type Snapshot = {
 };
 const snapshots = new Map<string, Snapshot>();
 
+function blockscoutApiKey(): string {
+  if (typeof window !== 'undefined') return '';
+  return process.env.BLOCKSCOUT_API_KEY || '';
+}
+
+function historyOrigin(): string {
+  return blockscoutApiKey() ? AUTH_ORIGIN : PUBLIC_ORIGIN;
+}
+
+function historyHeaders(): Record<string, string> {
+  const headers: Record<string, string> = typeof window === 'undefined'
+    ? { Accept: 'application/json', 'User-Agent': 'EtherView/1.0' }
+    : { Accept: 'application/json' };
+  const apiKey = blockscoutApiKey();
+  // The key stays in the Authorization header and is never copied into the URL.
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  return headers;
+}
+
 async function loadSnapshotPage(baseUrl: URL, snapshot: Snapshot, timeout: number): Promise<void> {
   const url = new URL(baseUrl);
   for (const [key, value] of snapshot.next ?? []) url.searchParams.set(key, value);
   try {
     const response = await fetch(url, {
-      headers: typeof window === 'undefined'
-        ? { Accept: 'application/json', 'User-Agent': 'EtherView/1.0' }
-        : { Accept: 'application/json' },
+      headers: historyHeaders(),
       signal: AbortSignal.timeout(Math.min(PAGE_TIMEOUT_MS, timeout)),
       cache: 'no-store',
     });
@@ -173,7 +191,10 @@ export async function fetchPublicHistory(params: URLSearchParams): Promise<Explo
   const start = (page - 1) * offset;
   if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(offset) || offset < 1 || start >= MAX_RECORDS) throw new Error('Public history window exceeded');
   const wanted = Math.min(page * offset, MAX_RECORDS);
-  const url = new URL(`/api/v2/addresses/${address.toLowerCase()}/${action === 'txlist' ? 'transactions' : 'token-transfers'}`, ORIGIN);
+  const path = historyOrigin() === AUTH_ORIGIN
+    ? `/1/api/v2/addresses/${address.toLowerCase()}/${action === 'txlist' ? 'transactions' : 'token-transfers'}`
+    : `/api/v2/addresses/${address.toLowerCase()}/${action === 'txlist' ? 'transactions' : 'token-transfers'}`;
+  const url = new URL(path, historyOrigin());
   if (action === 'tokentx') {
     url.searchParams.set('type', 'ERC-20');
     const contract = params.get('contractaddress');

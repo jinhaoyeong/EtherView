@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import Link from "next/link";
 import { formatEther } from "ethers";
@@ -68,7 +68,7 @@ const nativeAddress = "0x0000000000000000000000000000000000000000";
 function bounded<T>(
   promise: Promise<T>,
   signal: AbortSignal,
-  milliseconds = 35_000,
+  milliseconds = 45_000,
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     let finished = false;
@@ -100,9 +100,10 @@ function bounded<T>(
 async function loadPortfolio(
   address: string,
   signal: AbortSignal,
+  forceRefresh = false,
 ): Promise<Portfolio> {
   const tokensRequest = bounded(
-    WalletAPI.getPortfolioTokens(address, true),
+    WalletAPI.getPortfolioTokens(address, forceRefresh),
     signal,
   );
   const nativeRequest = bounded(
@@ -147,8 +148,18 @@ async function loadPortfolio(
     const balance = Number(token.balance);
     const price = Number(token.priceUSD);
     if (!Number.isFinite(balance) || balance <= 0) continue;
+    const liquidity = Number(token.liquidityUSD);
+    const quoteUnsupported =
+      !isWhitelisted(contract) &&
+      Number.isFinite(liquidity) &&
+      liquidity > 0 &&
+      Number.isFinite(balance * price) &&
+      balance * price > liquidity * 20;
     const hasPrice =
-      Number.isFinite(price) && price > 0 && Number.isFinite(balance * price);
+      Number.isFinite(price) &&
+      price > 0 &&
+      Number.isFinite(balance * price) &&
+      !quoteUnsupported;
     const normalized: Token = {
       address: contract,
       symbol:
@@ -253,9 +264,14 @@ export function EnhancedOverview({ walletAddress }: { walletAddress: string }) {
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("all");
   const [selected, setSelected] = useState<Token | null>(null);
+  const forceRefresh = useRef(false);
   const query = useQuery({
     queryKey: ["portfolio", walletAddress.toLowerCase()],
-    queryFn: ({ signal }) => loadPortfolio(walletAddress, signal),
+    queryFn: ({ signal }) => {
+      const refresh = forceRefresh.current;
+      forceRefresh.current = false;
+      return loadPortfolio(walletAddress, signal, refresh);
+    },
     staleTime: 120_000,
     retry: false,
     refetchInterval: settings?.data.autoRefresh
@@ -337,7 +353,7 @@ export function EnhancedOverview({ walletAddress }: { walletAddress: string }) {
         </div>
         <div className="evp-header-actions">
           {updatedAt && <span className="evp-updated">Updated {updatedAt}</span>}
-          <button className="secondary-button evp-refresh" onClick={() => query.refetch()} disabled={query.isFetching}>
+          <button className="secondary-button evp-refresh" onClick={() => { forceRefresh.current = true; void query.refetch(); }} disabled={query.isFetching}>
             <RefreshCw size={14} className={query.isFetching ? "animate-spin" : ""} />
             {query.isFetching ? "Updating" : "Refresh balances"}
           </button>
@@ -364,7 +380,7 @@ export function EnhancedOverview({ walletAddress }: { walletAddress: string }) {
           </div>
           <button
             className="inline-flex items-center gap-2 text-xs font-medium text-primary"
-            onClick={() => query.refetch()}
+            onClick={() => { forceRefresh.current = true; void query.refetch(); }}
           >
             Try again
             <ArrowRight size={14} />

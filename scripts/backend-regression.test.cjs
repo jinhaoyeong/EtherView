@@ -567,7 +567,7 @@ test('DEX reads coalesce, back off missing quotes, and return cached data during
   t.mock.method(globalThis, 'fetch', async () => {
     calls++;
     await new Promise(resolve => setTimeout(resolve, 5));
-    return { ok: true, json: async () => ({ pairs }) };
+    return { ok: true, json: async () => pairs };
   });
   const { dexscreenerProvider: provider } = loadSource('src/lib/providers/dexscreener.ts');
   await Promise.all([provider.getTokenPairs(usdc), provider.getTokenPairs(usdc), provider.getTokenPairs(usdc)]);
@@ -789,5 +789,131 @@ test('A public Etherscan environment name is not used as the server key', async 
   assert.equal(response.status, 200);
   assert.deepEqual(hosts, ['eth.blockscout.com']);
   assert.equal(JSON.stringify(await response.json()).includes('public-key-must-not-be-used'), false);
+});
+
+test('Server history uses the Blockscout key without putting it in the URL', async t => {
+  const previous = process.env.BLOCKSCOUT_API_KEY;
+  process.env.BLOCKSCOUT_API_KEY = 'blockscout-key-never-returned';
+  t.after(() => { if (previous === undefined) delete process.env.BLOCKSCOUT_API_KEY; else process.env.BLOCKSCOUT_API_KEY = previous; });
+  t.mock.method(globalThis, 'fetch', async (input, options) => {
+    const url = new URL(input);
+    assert.equal(url.origin, 'https://api.blockscout.com');
+    assert.equal(url.pathname, `/1/api/v2/addresses/${address}/transactions`);
+    assert.equal(url.searchParams.has('apikey'), false);
+    assert.equal(options.headers.Authorization, 'Bearer blockscout-key-never-returned');
+    return { ok: true, json: async () => ({ items: [], next_page_params: null }) };
+  });
+  const { fetchPublicHistory } = loadSource('src/lib/api/public-history.ts');
+  const result = await fetchPublicHistory(new URLSearchParams({ action: 'txlist', address }));
+  assert.equal(result.result.length, 0);
+  assert.equal(JSON.stringify(result).includes('blockscout-key-never-returned'), false);
+});
+
+test('Ethplorer proxy retries a rate limit and does not treat it as an empty wallet', async t => {
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls++;
+    return { ok: false, status: 429, json: async () => ({}) };
+  });
+  const { GET } = loadSource('src/app/api/ethplorer-proxy/route.ts');
+  const response = await GET(new Request(`http://localhost/api/ethplorer-proxy?addr=${address}`));
+  assert.equal(response.status, 503);
+  assert.equal((await response.json()).code, 'PROVIDER_UNAVAILABLE');
+  assert.equal(calls, 2);
+});
+
+test('Multicall uses the canonical mainnet Multicall2 contract', () => {
+  const { MULTICALL_ADDRESS } = loadSource('src/lib/eth/multicall.ts');
+  assert.equal(MULTICALL_ADDRESS.toLowerCase(), '0x5ba1e12693dc8f9c48aad8770482f4739beed696');
+});
+
+test('Whitelist pricing falls through when CoinMarketCap is unset', async t => {
+  const previous = process.env.COINMARKETCAP_API_KEY;
+  delete process.env.COINMARKETCAP_API_KEY;
+  t.after(() => {
+    if (previous === undefined) delete process.env.COINMARKETCAP_API_KEY;
+    else process.env.COINMARKETCAP_API_KEY = previous;
+  });
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (String(url).includes('coinbase.com')) {
+      return { ok: true, json: async () => ({ data: { amount: '2300' } }) };
+    }
+    return { ok: false, status: 401, json: async () => ({}) };
+  });
+  const { GET } = loadSource('src/app/api/price-proxy/route.ts', {
+    '@/lib/providers/cmc': { cmcProvider: { getWhitelistQuotes: async () => { throw new Error('CMC_API_KEY not configured'); } } },
+    '@/lib/providers/dexscreener': { dexscreenerProvider: {} },
+  });
+  const response = await GET(new Request('http://localhost/api/price-proxy?type=whitelist&symbols=ETH'));
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).ETH.usd, 2300);
+});
+
+test('Public CoinGecko token pricing is not requested as a multi-address batch', async t => {
+  const previous = process.env.COINGECKO_API_KEY;
+  delete process.env.COINGECKO_API_KEY;
+  t.after(() => {
+    if (previous === undefined) delete process.env.COINGECKO_API_KEY;
+    else process.env.COINGECKO_API_KEY = previous;
+  });
+  const urls = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    urls.push(String(url));
+    return { ok: true, status: 200, json: async () => ([]) };
+  });
+  const { GET } = loadSource('src/app/api/price-proxy/route.ts', {
+    '@/lib/providers/cmc': { cmcProvider: { getWhitelistQuotes: async () => new Map() } },
+    '@/lib/providers/dexscreener': { dexscreenerProvider: { isBlocked: () => false, getBatchTokenPrices: async () => new Map() } },
+  });
+  const response = await GET(new Request(`http://localhost/api/price-proxy?type=token&addresses=${usdc},0xdac17f958d2ee523a2206206994597c13d831ec7`));
+  assert.equal(response.status, 200);
+  assert.equal(urls.some(url => url.includes('coingecko.com') && url.includes(',')), false);
+});
+
+test('Dexscreener batch pricing uses the tokens endpoint and keeps Ethereum base-token quotes', async t => {
+  const requested = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    requested.push(String(url));
+    return {
+      ok: true,
+      json: async () => ([
+        { chainId: 'ethereum', dexId: 'uniswap', pairAddress: address, baseToken: { address: usdc, symbol: 'USDC' }, quoteToken: { address, symbol: 'WETH' }, priceUsd: '1.00', priceNative: '0.0004', liquidity: { usd: 1_000_000, base: 1, quote: 1 }, volume: { h24: 1000 }, priceChange: { h24: 0, h1: 0 } },
+        { chainId: 'base', dexId: 'uniswap', pairAddress: address, baseToken: { address: usdc, symbol: 'USDC' }, quoteToken: { address, symbol: 'WETH' }, priceUsd: '9.00', priceNative: '1', liquidity: { usd: 9_000_000, base: 1, quote: 1 }, volume: { h24: 1000 }, priceChange: { h24: 0, h1: 0 } },
+      ]),
+    };
+  });
+  const { dexscreenerProvider } = loadSource('src/lib/providers/dexscreener.ts');
+  const prices = await dexscreenerProvider.getBatchTokenPrices([usdc, '0xdac17f958d2ee523a2206206994597c13d831ec7']);
+  assert.equal(requested.length, 1);
+  assert.match(requested[0], /tokens\/v1\/ethereum\//);
+  assert.equal(prices.get(usdc).price, 1);
+  assert.equal(prices.has('0xdac17f958d2ee523a2206206994597c13d831ec7'), false);
+});
+
+test('Portfolio discovery waits for token history instead of painting a partial Ethplorer list', () => {
+  const source = fs.readFileSync(path.join(root, 'src/lib/api/wallet.ts'), 'utf8');
+  assert.match(source, /AbortSignal\.timeout\(20000\)/);
+  assert.match(source, /withTimeout\(fastP, 35000\)/);
+  assert.match(source, /const maxPages = 10/);
+  assert.match(source, /complete: !historyTimedOut/);
+  assert.match(source, /rawValue > liquidityUSD \* 20/);
+});
+
+test('Listing-price cache writes keep an existing DEX liquidity reading', () => {
+  const { priceCache } = loadSource('src/lib/api/priceCache.ts');
+  const address = '0xe330bd3141be4893274d65ab301278a200000000';
+  priceCache.prices.set(address, {
+    symbol: 'MONKEY',
+    address,
+    priceUSD: 1.811e-24,
+    timestamp: Date.now(),
+    source: 'dexscreener',
+    confidence: 0.8,
+    lastUpdated: Date.now(),
+    expiresAt: Date.now() + 60_000,
+    liquidityUSD: 14911.13,
+  });
+  priceCache.rememberObservedPrice('MONKEY', address, 1.811e-24, 'listing');
+  assert.equal(priceCache.getPriceInfo('MONKEY', address).liquidityUSD, 14911.13);
 });
 

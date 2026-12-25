@@ -41,7 +41,7 @@ export interface DexPair {
     base: number;
     quote: number;
   };
-  pairCreatedAt: number;
+  pairCreatedAt?: number;
   fdv?: number;
   marketCap?: number;
 }
@@ -86,12 +86,14 @@ export interface DexPairInfo {
 }
 
 class DexscreenerProvider {
-  private readonly BASE_URL = 'https://api.dexscreener.com/latest/dex';
+  private readonly TOKENS_URL = 'https://api.dexscreener.com/tokens/v1/ethereum';
   private readonly CACHE_DURATION = 5 * 60 * 1000; // 5 minutes for DEX data
   private cache = new Map<string, DexCacheEntry>();
   private missingUntil = new Map<string, number>();
   private inflight = new Map<string, Promise<TokenPriceInfo | null>>();
-  private readonly MAX_REQUESTS_PER_MINUTE = 30;
+  private batchInflight = new Map<string, Promise<Map<string, TokenPriceInfo>>>();
+  private readonly MAX_REQUESTS_PER_MINUTE = 60;
+  private readonly TOKEN_BATCH_SIZE = 30;
   private requestCount = 0;
   private lastRequestReset = Date.now();
   private blockedUntil = 0;
@@ -173,9 +175,9 @@ class DexscreenerProvider {
   private calculateConfidence(pair: DexPair): number {
     let confidence = 0.5; // Base confidence
 
-    const liquidity = pair.liquidity.usd;
-    const volume24h = pair.volume.h24;
-    const pairAge = Date.now() - pair.pairCreatedAt;
+    const liquidity = pair.liquidity?.usd || 0;
+    const volume24h = pair.volume?.h24 || 0;
+    const pairAge = pair.pairCreatedAt ? Date.now() - pair.pairCreatedAt : 0;
 
     // Liquidity confidence (higher liquidity = higher confidence)
     if (liquidity > 1000000) confidence += 0.3; // $1M+
@@ -192,8 +194,8 @@ class DexscreenerProvider {
 
     // Prefer pairs with established quote tokens (WETH, USDC, USDT)
     const establishedQuoteTokens = ['WETH', 'USDC', 'USDT', 'DAI', 'WBTC', 'BUSD'];
-    if (establishedQuoteTokens.includes(pair.quoteToken.symbol) ||
-        establishedQuoteTokens.includes(pair.baseToken.symbol)) {
+    if (establishedQuoteTokens.includes(pair.quoteToken?.symbol) ||
+        establishedQuoteTokens.includes(pair.baseToken?.symbol)) {
       confidence += 0.1;
     }
 
@@ -209,19 +211,19 @@ class DexscreenerProvider {
 
     const price = parseFloat(pair.priceUsd);
     const priceNative = parseFloat(pair.priceNative);
-    const pairAge = (Date.now() - pair.pairCreatedAt) / (1000 * 60 * 60 * 24); // days
+    const pairAge = pair.pairCreatedAt ? (Date.now() - pair.pairCreatedAt) / (1000 * 60 * 60 * 24) : 0; // days
 
     return {
       symbol: token.symbol,
       address: token.address,
       price,
       priceNative,
-      volume24h: pair.volume.h24,
-      change24h: pair.priceChange.h24,
-      change1h: pair.priceChange.h1,
-      liquidityUsd: pair.liquidity.usd,
-      liquidityBase: pair.liquidity.base,
-      liquidityQuote: pair.liquidity.quote,
+      volume24h: pair.volume?.h24 || 0,
+      change24h: pair.priceChange?.h24 || 0,
+      change1h: pair.priceChange?.h1 || 0,
+      liquidityUsd: pair.liquidity?.usd || 0,
+      liquidityBase: pair.liquidity?.base || 0,
+      liquidityQuote: pair.liquidity?.quote || 0,
       pairAge,
       pairAddress: pair.pairAddress,
       dexName: pair.dexId,
@@ -299,110 +301,117 @@ class DexscreenerProvider {
         return null
       }
     }
-    const ok = await this.checkRateLimit();
-    if (!ok) {
-      return null;
+    const batch = await this.getBatchTokenPrices([address]);
+    return batch.get(address) || null;
+  }
+
+  private pairsFromPayload(payload: unknown): DexPair[] {
+    if (Array.isArray(payload)) return payload as DexPair[];
+    if (payload && typeof payload === 'object' && Array.isArray((payload as DexResponse).pairs)) {
+      return (payload as DexResponse).pairs;
     }
-    this.requestCount++;
+    return [];
+  }
 
-    console.log(`🔍 Fetching Dexscreener data for ${address.slice(0, 8)}...`);
-
-    try {
+  private async fetchTokenBatch(addresses: string[]): Promise<DexPair[] | null> {
+    const ok = await this.checkRateLimit();
+    if (!ok) return null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      this.requestCount++;
       const response = await fetch(
-        `${this.BASE_URL}/search?q=${address}`,
+        `${this.TOKENS_URL}/${addresses.join(',')}`,
         {
           method: 'GET',
           headers: {
             'Accept': 'application/json',
             'User-Agent': 'EtherView/1.0'
           },
-          signal: AbortSignal.timeout(10000) // 10 second timeout
+          signal: AbortSignal.timeout(8000)
         }
       );
-
+      if (response.status === 429 && attempt === 0) {
+        await new Promise(resolve => setTimeout(resolve, 1200));
+        continue;
+      }
       if (!response.ok) {
-        if (response.status === 429) {
-          return null;
-        }
+        if (response.status === 429) this.blockedUntil = Date.now() + 20_000;
         return null;
       }
-
-      const data: DexResponse = await response.json();
-
-      if (!data.pairs || data.pairs.length === 0) {
-        console.log(`ℹ️ No pairs found for token ${address.slice(0, 8)}...`);
-        return null;
-      }
-
-      const bestPair = this.findBestPair(data.pairs, address);
-      if (!bestPair) {
-        console.log(`ℹ️ No valid pairs found for token ${address.slice(0, 8)}...`);
-        return null;
-      }
-
-      const priceInfo = this.normalizePairData(bestPair, address);
-
-      // Cache the result
-      this.setCachedPrice(address, priceInfo);
-
-      console.log(`✅ Dexscreener found pair: ${priceInfo.symbol} on ${priceInfo.dexName} with $${priceInfo.liquidityUsd.toFixed(2)} liquidity`);
-
-      return priceInfo;
-
-    } catch {
-      return null;
+      return this.pairsFromPayload(await response.json());
     }
+    this.blockedUntil = Date.now() + 20_000;
+    return null;
   }
 
   /**
    * Get multiple token prices in batch
    */
   async getBatchTokenPrices(addresses: string[]): Promise<Map<string, TokenPriceInfo>> {
+    const normalized = Array.from(new Set(addresses.filter(address => /^0x[\da-f]{40}$/i.test(address)).map(address => address.toLowerCase())));
+    const key = normalized.slice().sort().join(',');
+    const pending = this.batchInflight.get(key);
+    if (pending) return pending;
+    const task = this.loadBatchTokenPrices(normalized);
+    this.batchInflight.set(key, task);
+    try {
+      return await task;
+    } finally {
+      if (this.batchInflight.get(key) === task) this.batchInflight.delete(key);
+    }
+  }
+
+  private async loadBatchTokenPrices(addresses: string[]): Promise<Map<string, TokenPriceInfo>> {
     const results = new Map<string, TokenPriceInfo>();
-    const batchSize = 20; // Process in batches to avoid overwhelming the API
-
-    for (let i = 0; i < addresses.length; i += batchSize) {
-      if (this.isBlocked()) {
-        break;
+    const missing: string[] = [];
+    for (const address of addresses) {
+      const cached = this.getCachedPrice(address);
+      if (cached) {
+        results.set(address, cached);
+        continue;
       }
-      const batch = addresses.slice(i, i + batchSize);
-      console.log(`🔄 Processing Dexscreener batch ${Math.floor(i/batchSize) + 1}/${Math.ceil(addresses.length/batchSize)}`);
+      if ((this.missingUntil.get(address) || 0) > Date.now()) continue;
+      missing.push(address);
+    }
 
-      // Process batch concurrently with rate limiting
-      const promises = batch.map(async (address) => {
-        const priceInfo = await this.getTokenPairs(address);
-        return { address, priceInfo };
-      });
+    for (let i = 0; i < missing.length; i += this.TOKEN_BATCH_SIZE) {
+      if (this.isBlocked()) break;
+      const batch = missing.slice(i, i + this.TOKEN_BATCH_SIZE);
+      console.log(`🔄 Processing Dexscreener token batch ${Math.floor(i / this.TOKEN_BATCH_SIZE) + 1}/${Math.ceil(missing.length / this.TOKEN_BATCH_SIZE)}`);
+      let pairs: DexPair[] | null = null;
+      try {
+        pairs = await this.fetchTokenBatch(batch);
+      } catch {
+        pairs = null;
+      }
+      // A failed provider call is not evidence that these tokens have no quote.
+      if (!pairs) continue;
 
-      const batchResults = await Promise.all(promises);
-      let failCount = 0;
-
-      batchResults.forEach(({ address, priceInfo }) => {
-        if (priceInfo) {
-          results.set(address, priceInfo);
-        } else {
-          failCount++;
+      let priced = 0;
+      for (const address of batch) {
+        const bestPair = this.findBestPair(pairs, address);
+        if (!bestPair) {
+          if (this.missingUntil.size >= 1000) this.missingUntil.delete(this.missingUntil.keys().next().value!);
+          this.missingUntil.set(address, Date.now() + 30_000);
+          continue;
         }
-      });
-
-      if (failCount === batch.length && batch.length >= 5) {
-        this.consecutiveZeroBatches++;
-      } else {
-        this.consecutiveZeroBatches = 0;
+        const priceInfo = this.normalizePairData(bestPair, address);
+        if (!(priceInfo.price > 0)) {
+          this.missingUntil.set(address, Date.now() + 30_000);
+          continue;
+        }
+        this.setCachedPrice(address, priceInfo);
+        results.set(address, priceInfo);
+        priced++;
       }
 
+      if (priced === 0 && batch.length >= 5) this.consecutiveZeroBatches++;
+      else this.consecutiveZeroBatches = 0;
       if (this.consecutiveZeroBatches >= 6) {
         this.blockedUntil = Date.now() + 20_000;
         break;
       }
-
-      // Add delay between batches to respect rate limits
-      if (i + batchSize < addresses.length) {
-        await new Promise(resolve => setTimeout(resolve, 1000));
-      }
-
-      if (failCount > 0) {
-        console.log(`⚠️ Dexscreener partial batch: ${batch.length - failCount}/${batch.length} priced`);
+      if (priced < batch.length) {
+        console.log(`⚠️ Dexscreener partial batch: ${priced}/${batch.length} priced`);
       }
     }
 

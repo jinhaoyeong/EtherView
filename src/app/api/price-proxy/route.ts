@@ -8,7 +8,9 @@ import { dexscreenerProvider } from '@/lib/providers/dexscreener'
 type ProviderHealth = { cooldownUntil: number }
 const health: Record<string, ProviderHealth> = {}
 const wlCache: Map<string, { usd: number; source: string; ts: number; confidence: number }> = new Map()
-const tokenCache: Map<string, { usd: number; source: string; ts: number; confidence: number }> = new Map()
+const tokenCache: Map<string, { usd: number; source: string; ts: number; confidence: number; liquidityUsd?: number }> = new Map()
+const tokenMissUntil = new Map<string, number>()
+const tokenInflight = new Map<string, Promise<Record<string, { usd: number; source: string; confidence?: number; liquidityUsd?: number }>>>()
 let ethQuote: { usd: number; source: string; timestamp: number } | null = null
 let ethRequest: Promise<{ usd: number; source: string } | null> | null = null
 
@@ -23,12 +25,18 @@ function setCooldown(provider: string, seconds: number) {
 
 async function coingeckoTokenBatch(addresses: string[]) {
   const map: Record<string, { usd: number; source: string; confidence: number }> = {}
-  const chunkSize = 40
-  for (let i = 0; i < addresses.length; i += chunkSize) {
-    const chunk = addresses.slice(i, i + chunkSize)
+  const apiKey = process.env.COINGECKO_API_KEY || ''
+  // The public CoinGecko token_price endpoint accepts one contract address.
+  // A keyed request may send a documented batch; never fan out one call per token.
+  const chunks = apiKey
+    ? Array.from({ length: Math.ceil(addresses.length / 30) }, (_, i) => addresses.slice(i * 30, i * 30 + 30))
+    : addresses.length === 1 ? [addresses] : []
+  for (const chunk of chunks) {
     const url = `https://api.coingecko.com/api/v3/simple/token_price/ethereum?contract_addresses=${chunk.join(',')}&vs_currencies=usd`
     try {
-      const res = await fetch(url, { headers: { 'Accept': 'application/json', 'User-Agent': 'EtherView/1.0' }, signal: AbortSignal.timeout(6000) })
+      const headers: Record<string, string> = { Accept: 'application/json', 'User-Agent': 'EtherView/1.0' }
+      if (apiKey) headers['x-cg-demo-api-key'] = apiKey
+      const res = await fetch(url, { headers, signal: AbortSignal.timeout(6000) })
       if (res.status === 429) { setCooldown('coingecko', 20); break }
       if (!res.ok) { continue }
       const data = await res.json()
@@ -36,7 +44,6 @@ async function coingeckoTokenBatch(addresses: string[]) {
         const usd = data[addr.toLowerCase()]?.usd || 0
         if (usd > 0) map[addr.toLowerCase()] = { usd, source: 'coingecko', confidence: 0.7 }
       }
-      await new Promise(r => setTimeout(r, 150))
     } catch {}
   }
   return map
@@ -99,8 +106,8 @@ async function fetchFromCMC(addresses: string[]): Promise<Record<string, { usd: 
 }
 
 // Helper function to fetch from Dexscreener using new provider
-async function fetchFromDexscreener(addresses: string[]): Promise<Record<string, { usd: number; source: string; confidence: number }>> {
-  const result: Record<string, { usd: number; source: string; confidence: number }> = {}
+async function fetchFromDexscreener(addresses: string[]): Promise<Record<string, { usd: number; source: string; confidence: number; liquidityUsd?: number }>> {
+  const result: Record<string, { usd: number; source: string; confidence: number; liquidityUsd?: number }> = {}
 
   // Use the new Dexscreener provider for batch processing
   const dexPrices = await dexscreenerProvider.getBatchTokenPrices(addresses)
@@ -109,7 +116,8 @@ async function fetchFromDexscreener(addresses: string[]): Promise<Record<string,
     result[address.toLowerCase()] = {
       usd: priceInfo.price,
       source: 'dexscreener',
-      confidence: priceInfo.confidence
+      confidence: priceInfo.confidence,
+      liquidityUsd: priceInfo.liquidityUsd
     }
   })
 
@@ -138,16 +146,20 @@ export async function GET(req: NextRequest) {
         }
       }
       if (toFetch.length > 0) {
-        const quotes = await cmcProvider.getWhitelistQuotes(toFetch)
-        for (const s of toFetch) {
-          const q = quotes.get(s)
-          if (q && q.price > 0) {
-            wlCache.set(s, { usd: q.price, source: 'cmc', ts: now, confidence: q.confidence })
-            out[s] = { usd: q.price, source: 'cmc', confidence: q.confidence }
+        try {
+          const quotes = await cmcProvider.getWhitelistQuotes(toFetch)
+          for (const s of toFetch) {
+            const q = quotes.get(s)
+            if (q && q.price > 0) {
+              wlCache.set(s, { usd: q.price, source: 'cmc', ts: now, confidence: q.confidence })
+              out[s] = { usd: q.price, source: 'cmc', confidence: q.confidence }
+            }
           }
+        } catch {
+          // Missing keys and CMC outages fall through to public spot quotes.
         }
         const stillMissingSyms = toFetch.filter(s => !out[s])
-        for (const s of stillMissingSyms) {
+        await Promise.all(stillMissingSyms.map(async (s) => {
           let filled: { usd: number; source: string } | null = null
           if (!inCooldown('cryptocompare')) {
             try { filled = await cryptocompareSpot(s) } catch {}
@@ -159,7 +171,7 @@ export async function GET(req: NextRequest) {
             wlCache.set(s, { usd: filled.usd, source: filled.source, ts: now, confidence: 0.7 })
             out[s] = { usd: filled.usd, source: filled.source, confidence: 0.7 }
           }
-        }
+        }))
       }
       return NextResponse.json(out, { status: 200 })
     }
@@ -171,7 +183,12 @@ export async function GET(req: NextRequest) {
       if (addresses.length > 100 || addresses.some(a => !isEthereumAddress(a))) return NextResponse.json({ error: 'Invalid Ethereum addresses or more than 100 addresses' }, { status: 400 })
       if (addresses.length === 0) return NextResponse.json({}, { status: 200 })
 
-      const result: Record<string, { usd: number; source: string; confidence?: number }> = {}
+      const inflightKey = addresses.slice().sort().join(',')
+      const pending = tokenInflight.get(inflightKey)
+      if (pending) return NextResponse.json(await pending, { status: 200 })
+
+      const work = (async () => {
+      const result: Record<string, { usd: number; source: string; confidence?: number; liquidityUsd?: number }> = {}
 
       // Use cache first to avoid rate limits
       const now = Date.now()
@@ -182,15 +199,16 @@ export async function GET(req: NextRequest) {
         if (cached) {
           const ttl = cached.source === 'cmc' ? 10 * 60 * 1000 : 5 * 60 * 1000
           if (now - cached.ts < ttl && cached.usd > 0) {
-            result[key] = { usd: cached.usd, source: cached.source, confidence: cached.confidence }
+            result[key] = { usd: cached.usd, source: cached.source, confidence: cached.confidence, liquidityUsd: cached.liquidityUsd }
             continue
           }
         }
+        if ((tokenMissUntil.get(key) || 0) > now) continue
         fresh.push(a)
       }
 
       if (fresh.length === 0) {
-        return NextResponse.json(result, { status: 200 })
+        return result
       }
 
       // Provider rotation strategy with adaptive cooldowns
@@ -205,6 +223,12 @@ export async function GET(req: NextRequest) {
     if (Date.now() - budgetStart >= BUDGET_MS) break
     if (inCooldown(provider.name)) {
       console.log(`⏳ Skipping ${provider.name} - in cooldown`)
+      continue
+    }
+    if (provider.name === 'coingecko' && fresh.length !== 1 && !process.env.COINGECKO_API_KEY) {
+      continue
+    }
+    if (provider.name === 'cmc' && !process.env.COINMARKETCAP_API_KEY) {
       continue
     }
     if (provider.name === 'dexscreener' && dexscreenerProvider.isBlocked()) {
@@ -227,7 +251,8 @@ export async function GET(req: NextRequest) {
               result[key] = {
                 usd: data.usd,
                 source: data.source,
-                confidence: newConfidence
+                confidence: newConfidence,
+                liquidityUsd: 'liquidityUsd' in data && typeof data.liquidityUsd === 'number' ? data.liquidityUsd : undefined
               }
             }
           })
@@ -260,7 +285,8 @@ export async function GET(req: NextRequest) {
                 result[address.toLowerCase()] = {
                   usd: priceInfo.price,
                   source: 'dexscreener',
-                  confidence: priceInfo.confidence
+                  confidence: priceInfo.confidence,
+                  liquidityUsd: priceInfo.liquidityUsd
                 }
               }
             })
@@ -343,13 +369,25 @@ export async function GET(req: NextRequest) {
             usd: r.usd,
             source: r.source,
             ts: now,
-            confidence: r.confidence || 0.7
+            confidence: r.confidence || 0.7,
+            liquidityUsd: r.liquidityUsd
           })
+          tokenMissUntil.delete(key)
+        } else {
+          if (tokenMissUntil.size >= 1000) tokenMissUntil.delete(tokenMissUntil.keys().next().value!)
+          tokenMissUntil.set(key, Date.now() + 30_000)
         }
       }
 
       console.log(`📊 Token pricing complete: ${Object.keys(result).length}/${addresses.length} tokens priced`)
-      return NextResponse.json(result, { status: 200 })
+      return result
+      })()
+      tokenInflight.set(inflightKey, work)
+      try {
+        return NextResponse.json(await work, { status: 200 })
+      } finally {
+        if (tokenInflight.get(inflightKey) === work) tokenInflight.delete(inflightKey)
+      }
     }
 
     if (type === 'eth') {

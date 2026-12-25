@@ -63,64 +63,55 @@ async function fetchEthplorer(addr: string): Promise<TokenRow[] | null> {
 async function fetchBlockscoutTokens(addr: string): Promise<TokenRow[] | null> {
   const apiKey = process.env.BLOCKSCOUT_API_KEY || ''
   if (!apiKey) return null
-  const tokens: TokenRow[] = []
-  let next: URLSearchParams | null = null
-  let lastStatus = 0
-  for (let page = 0; page < 8; page++) {
-    const url = new URL(`/1/api/v2/addresses/${addr}/token-balances`, 'https://api.blockscout.com')
-    if (next) {
-      for (const [key, value] of next) url.searchParams.set(key, value)
-    }
-    const res = await fetch(url, {
-      headers: {
-        Accept: 'application/json',
-        'User-Agent': 'EtherView/1.0',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      signal: AbortSignal.timeout(15000),
-      cache: 'no-store',
-    })
-    if (!res.ok) {
-      lastStatus = res.status
-      return tokens.length > 0 ? tokens : null
-    }
-    const json = await res.json()
-    const body = asRecord(json)
-    const items = Array.isArray(json) ? json : (Array.isArray(body?.items) ? body.items : [])
-    for (const item of items) {
-      const row = asRecord(item)
-      const token = asRecord(row?.token)
-      const address = typeof token?.address_hash === 'string' ? token.address_hash.toLowerCase() : (typeof token?.address === 'string' ? token.address.toLowerCase() : '')
-      if (!isEthereumAddress(address)) continue
-      if (typeof token?.type === 'string' && token.type !== 'ERC-20') continue
-      const parsedDecimals = Number(token?.decimals ?? 18)
-      const decimals = Number.isInteger(parsedDecimals) && parsedDecimals >= 0 && parsedDecimals <= 255 ? parsedDecimals : 18
-      const raw = typeof row?.value === 'string' || typeof row?.value === 'number' ? String(row.value) : ''
-      if (!/^\d+$/.test(raw)) continue
-      const amount = Number(raw) / Math.pow(10, decimals)
-      if (!Number.isFinite(amount) || amount <= 0) continue
-      const price = Number(token?.exchange_rate)
-      tokens.push({
-        id: address,
-        address,
-        symbol: typeof token?.symbol === 'string' && token.symbol ? token.symbol : 'UNKNOWN',
-        name: typeof token?.name === 'string' && token.name ? token.name : (typeof token?.symbol === 'string' ? token.symbol : 'Unknown Token'),
-        decimals,
-        amount,
-        price: Number.isFinite(price) && price > 0 ? price : 0,
+  const url = new URL('https://api.blockscout.com/v2/api')
+  url.searchParams.set('chain_id', '1')
+  url.searchParams.set('module', 'account')
+  url.searchParams.set('action', 'tokenlist')
+  url.searchParams.set('address', addr)
+  // This endpoint sometimes stalls from the Worker and succeeds on a second try.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(url, {
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'EtherView/1.0',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        signal: AbortSignal.timeout(12000),
+        cache: 'no-store',
       })
+      if (!res.ok) continue
+      const json = await res.json()
+      const body = asRecord(json)
+      const items = Array.isArray(body?.result) ? body.result : []
+      const tokens: TokenRow[] = []
+      for (const item of items) {
+        const row = asRecord(item)
+        const address = typeof row?.contractAddress === 'string' ? row.contractAddress.toLowerCase() : ''
+        if (!isEthereumAddress(address)) continue
+        if (typeof row?.type === 'string' && row.type !== 'ERC-20') continue
+        const parsedDecimals = Number(row?.decimals ?? 18)
+        const decimals = Number.isInteger(parsedDecimals) && parsedDecimals >= 0 && parsedDecimals <= 255 ? parsedDecimals : 18
+        const raw = typeof row?.balance === 'string' || typeof row?.balance === 'number' ? String(row.balance) : ''
+        if (!/^\d+$/.test(raw)) continue
+        const amount = Number(raw) / Math.pow(10, decimals)
+        if (!Number.isFinite(amount) || amount <= 0) continue
+        tokens.push({
+          id: address,
+          address,
+          symbol: typeof row?.symbol === 'string' && row.symbol ? row.symbol : 'UNKNOWN',
+          name: typeof row?.name === 'string' && row.name ? row.name : (typeof row?.symbol === 'string' ? row.symbol : 'Unknown Token'),
+          decimals,
+          amount,
+          price: 0,
+        })
+      }
+      if (tokens.length > 0) return tokens
+    } catch {
+      // Retry a stalled token-list read once before reporting the provider unavailable.
     }
-    const cursor = asRecord(body?.next_page_params)
-    if (!cursor || items.length === 0) break
-    const params = new URLSearchParams()
-    for (const [key, value] of Object.entries(cursor)) {
-      if (!/^[a-z0-9_]+$/i.test(key)) continue
-      if ((typeof value === 'number' && Number.isSafeInteger(value)) || (typeof value === 'string' && value.length <= 128)) params.set(key, String(value))
-    }
-    if (![...params.keys()].length) break
-    next = params
   }
-  return tokens
+  return null
 }
 
 export async function GET(req: NextRequest) {

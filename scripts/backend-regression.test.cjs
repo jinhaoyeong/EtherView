@@ -867,3 +867,21 @@ test('Portfolio discovery waits for token history instead of painting a partial 
   assert.match(source, /rawValue > liquidityUSD \* 20/);
 });
 
+test('Listing-price cache writes keep an existing DEX liquidity reading', () => {
+  const { priceCache } = loadSource('src/lib/api/priceCache.ts');
+  const address = '0xe330bd3141be4893274d65ab301278a200000000';
+  priceCache.prices.set(address, {
+    symbol: 'MONKEY',
+    address,
+    priceUSD: 1.811e-24,
+    timestamp: Date.now(),
+    source: 'dexscreener',
+    confidence: 0.8,
+    lastUpdated: Date.now(),
+    expiresAt: Date.now() + 60_000,
+    liquidityUSD: 14911.13,
+  });
+  priceCache.rememberObservedPrice('MONKEY', address, 1.811e-24, 'listing');
+  assert.equal(priceCache.getPriceInfo('MONKEY', address).liquidityUSD, 14911.13);
+});
+

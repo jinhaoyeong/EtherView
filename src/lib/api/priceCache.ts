@@ -177,10 +177,14 @@ export class PriceCache {
     this.cacheTokenPrice(symbol, address, price, source, confidence);
   }
 
-  private cacheTokenPrice(symbol: string, address: string | undefined, price: number, source: string, confidence: number): void {
+  private cacheTokenPrice(symbol: string, address: string | undefined, price: number, source: string, confidence: number, liquidityUSD?: number): void {
     const cacheKey = address ? `${address.toLowerCase()}` : symbol.toLowerCase();
     const now = Date.now();
     const cacheDuration = this.CACHE_DURATION[source as keyof typeof this.CACHE_DURATION] || 5 * 60 * 1000;
+    const previous = this.prices.get(cacheKey);
+    const keptLiquidity = typeof liquidityUSD === 'number' && liquidityUSD > 0
+      ? liquidityUSD
+      : previous?.liquidityUSD;
 
     const tokenPrice: TokenPrice = {
       symbol,
@@ -190,7 +194,8 @@ export class PriceCache {
       source,
       confidence,
       lastUpdated: now,
-      expiresAt: now + cacheDuration
+      expiresAt: now + cacheDuration,
+      liquidityUSD: keptLiquidity
     };
 
     this.prices.set(cacheKey, tokenPrice);

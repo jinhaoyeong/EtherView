@@ -38,6 +38,12 @@ export async function POST(req: NextRequest) {
       // Some providers respond with HTTP 200 on rate limits and outages. Try the next one.
       const results = Array.isArray(data) ? data : [data];
       if (!results.length || results.every(item => item?.error && [-32005, -32016, -32603, 429].includes(item.error.code))) continue;
+      const requests = Array.isArray(body) ? body : [body];
+      const emptyCall = results.every((item, index) => {
+        const method = requests[index] && typeof requests[index] === 'object' ? (requests[index] as { method?: string }).method : undefined;
+        return method === 'eth_call' && (item?.result === '0x' || item?.result === '0x0');
+      });
+      if (emptyCall) continue;
       return NextResponse.json(data);
     } catch {
       // URLs can contain provider credentials; never log the URL or fetch error object.

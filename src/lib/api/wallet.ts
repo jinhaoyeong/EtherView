@@ -800,7 +800,7 @@ export class WalletAPI {
             const priceMap = await priceCache.fetchTokenPricesByAddress(needPricingAddrs);
             const missingLiquidity = needPricingAddrs.filter(addr => {
               const cached = priceCache.getPriceInfo('', addr);
-              return (priceMap[addr] > 0) && !(cached?.liquidityUSD && cached.liquidityUSD > 0) && !ETHEREUM_TOKEN_WHITELIST[addr];
+              return (priceMap[addr] > 0) && !((cached?.liquidityUSD || 0) >= 5000) && !ETHEREUM_TOKEN_WHITELIST[addr];
             }).slice(0, 16);
             for (const addr of missingLiquidity) {
               const extra = await priceCache.fetchTokenPricesByAddress([addr]);

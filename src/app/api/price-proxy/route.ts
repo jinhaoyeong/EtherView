@@ -123,6 +123,44 @@ async function rpcEthCall(to: string, data: string): Promise<string | null> {
   }
 }
 
+async function fillUniswapQuotes(addresses: string[], ethUsd: number, deadline: number): Promise<Record<string, { usd: number; liquidityUsd: number }>> {
+  const quotes: Record<string, { usd: number; liquidityUsd: number }> = {}
+  if (!(ethUsd > 0) || addresses.length === 0) return quotes
+  const factory = '0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f'
+  const weth = 'c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2'
+  let index = 0
+  const workers = Array.from({ length: Math.min(3, addresses.length) }, async () => {
+    while (index < addresses.length && Date.now() < deadline) {
+      const address = addresses[index++]
+      const token = address.toLowerCase().slice(2)
+      const pairWord = await rpcEthCall(factory, `0xe6a43905${token.padStart(64, '0')}${weth.padStart(64, '0')}`)
+      const pair = pairWord ? `0x${pairWord.slice(-40)}` : ''
+      if (!/^0x[0-9a-f]{40}$/.test(pair) || pair === '0x0000000000000000000000000000000000000000') continue
+      const [reserves, token0Word, decimalsWord] = await Promise.all([
+        rpcEthCall(pair, '0x0902f1ac'),
+        rpcEthCall(pair, '0x0dfe1681'),
+        rpcEthCall(address, '0x313ce567'),
+      ])
+      if (!reserves || !token0Word || !decimalsWord || reserves.length < 130) continue
+      const reserve0 = Number(BigInt(`0x${reserves.slice(2, 66)}`))
+      const reserve1 = Number(BigInt(`0x${reserves.slice(66, 130)}`))
+      const decimals = Number(BigInt(decimalsWord))
+      if (!Number.isInteger(decimals) || decimals < 0 || decimals > 36) continue
+      const tokenIs0 = token0Word.slice(-40) === token
+      const tokenReserve = tokenIs0 ? reserve0 : reserve1
+      const wethReserve = tokenIs0 ? reserve1 : reserve0
+      if (!(tokenReserve > 0) || !(wethReserve > 0)) continue
+      const usd = (wethReserve / 1e18) / (tokenReserve / 10 ** decimals) * ethUsd
+      const liquidityUsd = 2 * (wethReserve / 1e18) * ethUsd
+      if (Number.isFinite(usd) && usd > 0 && Number.isFinite(liquidityUsd) && liquidityUsd > 0) {
+        quotes[address.toLowerCase()] = { usd, liquidityUsd }
+      }
+    }
+  })
+  await Promise.all(workers)
+  return quotes
+}
+
 async function fillUniswapLiquidity(addresses: string[], ethUsd: number): Promise<Record<string, number>> {
   const liquidity: Record<string, number> = {}
   if (!(ethUsd > 0)) return liquidity
@@ -438,6 +476,17 @@ export async function GET(req: NextRequest) {
         Object.entries(blockscoutPrices).forEach(([addr, data]) => {
           if (!result[addr]) result[addr] = data
         })
+      }
+
+      const stillUnquoted = fresh.filter(a => !result[a.toLowerCase()])
+      if (stillUnquoted.length > 0 && Date.now() - budgetStart < BUDGET_MS) {
+        const ethUsd = ethQuote && ethQuote.usd > 0 ? ethQuote.usd : 1600
+        const uniswapQuotes = await fillUniswapQuotes(stillUnquoted, ethUsd, budgetStart + BUDGET_MS)
+        for (const [address, quote] of Object.entries(uniswapQuotes)) {
+          if (!result[address]) {
+            result[address] = { usd: quote.usd, source: 'uniswap', confidence: 0.6, liquidityUsd: quote.liquidityUsd }
+          }
+        }
       }
 
       // Final fallback - symbol-based pricing for whitelist tokens

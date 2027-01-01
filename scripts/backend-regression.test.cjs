@@ -939,8 +939,8 @@ test('Portfolio discovery waits for token history instead of painting a partial 
   const source = fs.readFileSync(path.join(root, 'src/lib/api/wallet.ts'), 'utf8');
   assert.match(source, /AbortSignal\.timeout\(45000\)/);
   assert.match(source, /withTimeout\(fastP, 160000\)/);
-  assert.match(source, /const maxPages = 2/);
-  assert.match(source, /const offset = 1000/);
+  assert.match(source, /const maxPages = 12/);
+  assert.match(source, /const offset = 100/);
   assert.match(source, /const batchSize = 1/);
   assert.match(source, /complete: !historyTimedOut/);
   assert.match(source, /rawValue > liquidityUSD \* 0\.5/);

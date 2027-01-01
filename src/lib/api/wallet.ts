@@ -337,8 +337,8 @@ export class WalletAPI {
       let allTransactions: any[] = [];
 
       try {
-        const offset = 1000;
-        const maxPages = 2;
+        const offset = 100;
+        const maxPages = 12;
         const maxRecords = 1200;
         // One history page at a time. Parallel pages share one Blockscout cursor
         // and the Worker gets HTTP 429 when those reads overlap.
@@ -376,6 +376,8 @@ export class WalletAPI {
             failedPages += lengths.filter(len => len < 0).length;
             const reachedEnd = lengths.some(len => len > -1 && len < offset) || allTransactions.length >= maxRecords;
             if (reachedEnd) break;
+            // A rate-limited page is retried on the next pass instead of ending discovery.
+            if (lengths.every(len => len < 0)) await new Promise(resolve => setTimeout(resolve, 2500));
             await new Promise(resolve => setTimeout(resolve, 200));
           }
           return { failedPages, attemptedPages };

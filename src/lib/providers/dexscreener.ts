@@ -382,8 +382,22 @@ class DexscreenerProvider {
       } catch {
         pairs = null;
       }
-      // A failed provider call is not evidence that these tokens have no quote.
-      if (!pairs) continue;
+      // A failed batch is often a rate limit. Retry the tokens one at a time
+      // before leaving them unpriced.
+      if (!pairs) {
+        pairs = [];
+        for (const address of batch) {
+          if (this.isBlocked()) break;
+          try {
+            const single = await this.fetchTokenBatch([address]);
+            if (single) pairs.push(...single);
+          } catch {
+            // Keep going so one failed token does not drop the rest.
+          }
+          await new Promise(resolve => setTimeout(resolve, 250));
+        }
+        if (pairs.length === 0) continue;
+      }
 
       let priced = 0;
       for (const address of batch) {

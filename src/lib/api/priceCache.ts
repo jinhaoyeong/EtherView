@@ -419,41 +419,47 @@ export class PriceCache {
     }
 
     const start = Date.now();
-    const BUDGET_MS = 45000;
+    const BUDGET_MS = 90000;
     for (const chunk of chunks) {
-      try {
-        const origin = typeof window !== 'undefined' ? window.location.origin : (process.env.NEXTAUTH_URL || `http://localhost:${process.env.PORT || 3000}`);
-        const res = await fetch(`${origin}/api/price-proxy?type=token&addresses=${chunk.join(',')}`, { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(20000) })
-        if (res.ok) {
-          const data = await res.json()
-          for (const addr of chunk) {
-            const entry = data[addr.toLowerCase()]
-            const p = entry && typeof entry.usd === 'number' ? entry.usd : 0
-            if (p > 0) {
-              const now = Date.now()
-              const src = entry.source || 'proxy'
-              const ttl = this.CACHE_DURATION[src as keyof typeof this.CACHE_DURATION] || 5 * 60 * 1000
-              this.prices.set(
-                addr.toLowerCase(),
-                {
-                  symbol: '',
-                  address: addr.toLowerCase(),
-                  priceUSD: p,
-                  timestamp: Date.now(),
-                  source: src,
-                  confidence: typeof entry?.confidence === 'number' ? entry.confidence : 0.5,
-                  lastUpdated: now,
-                  expiresAt: now + ttl,
-                  liquidityUSD: typeof entry?.liquidityUsd === 'number' && entry.liquidityUsd > 0 ? entry.liquidityUsd : undefined,
-                }
-              )
-              result[addr.toLowerCase()] = p
-            } else {
-              result[addr.toLowerCase()] = 0
+      for (let attempt = 0; attempt < 2; attempt++) {
+        let priced = 0;
+        try {
+          const origin = typeof window !== 'undefined' ? window.location.origin : (process.env.NEXTAUTH_URL || `http://localhost:${process.env.PORT || 3000}`);
+          const res = await fetch(`${origin}/api/price-proxy?type=token&addresses=${chunk.join(',')}`, { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(20000) })
+          if (res.ok) {
+            const data = await res.json()
+            for (const addr of chunk) {
+              const entry = data[addr.toLowerCase()]
+              const p = entry && typeof entry.usd === 'number' ? entry.usd : 0
+              if (p > 0) {
+                const now = Date.now()
+                const src = entry.source || 'proxy'
+                const ttl = this.CACHE_DURATION[src as keyof typeof this.CACHE_DURATION] || 5 * 60 * 1000
+                this.prices.set(
+                  addr.toLowerCase(),
+                  {
+                    symbol: '',
+                    address: addr.toLowerCase(),
+                    priceUSD: p,
+                    timestamp: Date.now(),
+                    source: src,
+                    confidence: typeof entry?.confidence === 'number' ? entry.confidence : 0.5,
+                    lastUpdated: now,
+                    expiresAt: now + ttl,
+                    liquidityUSD: typeof entry?.liquidityUsd === 'number' && entry.liquidityUsd > 0 ? entry.liquidityUsd : undefined,
+                  }
+                )
+                result[addr.toLowerCase()] = p
+                priced++
+              } else if (!(result[addr.toLowerCase()] > 0)) {
+                result[addr.toLowerCase()] = 0
+              }
             }
           }
-        }
-      } catch {}
+        } catch {}
+        if (priced > 0 || attempt === 1 || Date.now() - start > BUDGET_MS) break;
+        await new Promise(resolve => setTimeout(resolve, 800));
+      }
       if (Date.now() - start > BUDGET_MS) {
         break;
       }

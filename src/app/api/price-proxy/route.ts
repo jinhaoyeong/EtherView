@@ -225,6 +225,28 @@ async function fillUniswapLiquidity(addresses: string[], ethUsd: number): Promis
   return liquidity
 }
 
+async function fillUniswapLiquidityDirect(addresses: string[], ethUsd: number): Promise<Record<string, number>> {
+  const liquidity: Record<string, number> = {}
+  if (!(ethUsd > 0)) return liquidity
+  const factory = '0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f'
+  const weth = 'c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2'
+  for (const address of addresses) {
+    const token = address.toLowerCase().slice(2).padStart(64, '0')
+    const pairWord = await rpcEthCall(factory, `0xe6a43905${token}${weth.padStart(64, '0')}`)
+    const pair = pairWord ? `0x${pairWord.slice(-40)}` : ''
+    if (!/^0x[0-9a-f]{40}$/.test(pair) || pair === '0x0000000000000000000000000000000000000000') continue
+    const reserves = await rpcEthCall(pair, '0x0902f1ac')
+    const token0 = await rpcEthCall(pair, '0x0dfe1681')
+    if (!reserves || !token0 || reserves.length < 130) continue
+    const reserve0 = Number(BigInt(`0x${reserves.slice(2, 66)}`))
+    const reserve1 = Number(BigInt(`0x${reserves.slice(66, 130)}`))
+    const wethReserve = token0.slice(-40) === weth ? reserve0 : reserve1
+    const liquidityUsd = 2 * (wethReserve / 1e18) * ethUsd
+    if (Number.isFinite(liquidityUsd) && liquidityUsd > 0) liquidity[address.toLowerCase()] = liquidityUsd
+  }
+  return liquidity
+}
+
 async function fillUniswapV3Liquidity(addresses: string[], ethUsd: number, deadline: number): Promise<Record<string, number>> {
   const liquidity: Record<string, number> = {}
   if (!(ethUsd > 0) || addresses.length === 0) return liquidity
@@ -536,6 +558,17 @@ export async function GET(req: NextRequest) {
           if (result[address] && (!(result[address].liquidityUsd) || liquidityUsd > (result[address].liquidityUsd || 0))) {
             result[address].liquidityUsd = liquidityUsd
           }
+        }
+      }
+      const thinLiquidity = addresses.filter(a => {
+        const quote = result[a.toLowerCase()]
+        return quote && quote.usd > 0 && !WHITELIST_MAINNET[a.toLowerCase()] && (!(typeof quote.liquidityUsd === 'number') || quote.liquidityUsd < 5_000)
+      })
+      if (thinLiquidity.length > 0 && Date.now() - budgetStart < BUDGET_MS) {
+        const ethUsd = ethQuote && ethQuote.usd > 0 ? ethQuote.usd : 1600
+        const directLiquidity = await fillUniswapLiquidityDirect(thinLiquidity, ethUsd)
+        for (const [address, liquidityUsd] of Object.entries(directLiquidity)) {
+          if (result[address] && liquidityUsd > (result[address].liquidityUsd || 0)) result[address].liquidityUsd = liquidityUsd
         }
       }
       // A thin Uniswap V2 pair is not the whole market. Keep the deeper V3 WETH pool when it is larger.

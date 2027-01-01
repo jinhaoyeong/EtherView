@@ -339,7 +339,8 @@ export async function GET(req: NextRequest) {
         const cached = tokenCache.get(key)
         if (cached) {
           const ttl = cached.source === 'cmc' ? 10 * 60 * 1000 : 5 * 60 * 1000
-          if (now - cached.ts < ttl && cached.usd > 0) {
+          const cachedLiquidity = typeof cached.liquidityUsd === 'number' && cached.liquidityUsd > 0
+          if (now - cached.ts < ttl && cached.usd > 0 && (cachedLiquidity || WHITELIST_MAINNET[key])) {
             result[key] = { usd: cached.usd, source: cached.source, confidence: cached.confidence, liquidityUsd: cached.liquidityUsd }
             continue
           }
@@ -443,7 +444,7 @@ export async function GET(req: NextRequest) {
         }
       }
 
-      const needsLiquidity = fresh.filter(a => {
+      const needsLiquidity = addresses.filter(a => {
         const quote = result[a.toLowerCase()]
         return quote && quote.usd > 0 && !(typeof quote.liquidityUsd === 'number' && quote.liquidityUsd > 0) && !WHITELIST_MAINNET[a.toLowerCase()]
       })
@@ -458,7 +459,7 @@ export async function GET(req: NextRequest) {
           // A missing liquidity reading leaves the unverified quote uncounted.
         }
       }
-      const stillNeedsLiquidity = fresh.filter(a => {
+      const stillNeedsLiquidity = addresses.filter(a => {
         const quote = result[a.toLowerCase()]
         return quote && quote.usd > 0 && !(typeof quote.liquidityUsd === 'number' && quote.liquidityUsd > 0) && !WHITELIST_MAINNET[a.toLowerCase()]
       })
@@ -554,7 +555,7 @@ export async function GET(req: NextRequest) {
       }
 
       // Cache results (5-10 minutes based on source)
-      for (const a of fresh) {
+      for (const a of addresses) {
         const key = a.toLowerCase()
         const r = result[key]
         if (r && r.usd > 0) {

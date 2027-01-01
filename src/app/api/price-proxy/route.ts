@@ -682,7 +682,7 @@ export async function GET(req: NextRequest) {
 
       const dustLiquidity = addresses.filter(a => {
         const quote = result[a.toLowerCase()]
-        return quote && quote.usd > 0 && !WHITELIST_MAINNET[a.toLowerCase()] && (!(typeof quote.liquidityUsd === 'number') || quote.liquidityUsd < 1)
+        return quote && quote.usd > 0 && !WHITELIST_MAINNET[a.toLowerCase()] && (!(typeof quote.liquidityUsd === 'number') || quote.liquidityUsd < 5_000)
       })
       if (dustLiquidity.length > 0) {
         const ethUsd = ethQuote && ethQuote.usd > 0 ? ethQuote.usd : 1600

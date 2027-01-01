@@ -553,6 +553,24 @@ export class WalletAPI {
         }
         await new Promise(resolve => setTimeout(resolve, 400 * (attempt + 1)));
       }
+      // The Worker can be rate limited while the browser can still read Routescan.
+      if (typeof window !== 'undefined') {
+        try {
+          const direct = new URL('https://api.routescan.io/v2/network/mainnet/evm/1/etherscan/api');
+          direct.searchParams.set('module', 'account');
+          direct.searchParams.set('action', 'addresstokenbalance');
+          direct.searchParams.set('address', address.toLowerCase());
+          direct.searchParams.set('page', String(pageNumber));
+          direct.searchParams.set('offset', String(pageSize));
+          const res = await fetch(direct, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(15000) });
+          if (res.ok) {
+            const body = await res.json();
+            if (body?.status === '1' && Array.isArray(body.result)) return body.result;
+          }
+        } catch {
+          // A failed direct read is still not an empty wallet.
+        }
+      }
       return null;
     };
     const absorb = (rows: any[]) => {

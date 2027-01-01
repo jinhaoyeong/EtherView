@@ -9,14 +9,19 @@ const inflight = new Map<string, Promise<unknown>>();
 const ACCOUNT_ACTIONS = new Set(['balance', 'tokenbalance', 'txlist', 'tokentx', 'addresstokenbalance']);
 
 async function fetchEthplorerTokenBalances(address: string) {
-  const response = await fetch(`https://api.ethplorer.io/getAddressInfo/${address}?apiKey=freekey`, {
-    headers: { Accept: 'application/json', 'User-Agent': 'EtherView/1.0' },
-    signal: AbortSignal.timeout(8_000),
-    cache: 'no-store',
-  });
-  if (!response.ok) throw new Error('Token balance provider unavailable');
+  let response: Response | null = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    response = await fetch(`https://api.ethplorer.io/getAddressInfo/${address}?apiKey=freekey`, {
+      headers: { Accept: 'application/json', 'User-Agent': 'EtherView/1.0' },
+      signal: AbortSignal.timeout(8_000),
+      cache: 'no-store',
+    });
+    if (response.status !== 429 || attempt === 2) break;
+    await new Promise(resolve => setTimeout(resolve, 700 * (attempt + 1)));
+  }
+  if (!response || !response.ok) throw new Error(`Ethplorer HTTP ${response ? response.status : 0}`);
   const body = await response.json() as { tokens?: unknown };
-  if (!Array.isArray(body.tokens)) throw new Error('Token balance provider unavailable');
+  if (!Array.isArray(body.tokens)) throw new Error('Ethplorer returned no token list');
   const result = body.tokens.flatMap(item => {
     if (!item || typeof item !== 'object') return [];
     const row = item as Record<string, unknown>;
@@ -53,9 +58,9 @@ async function fetchRoutescanTokenBalances(params: URLSearchParams) {
         signal: AbortSignal.timeout(12_000),
         cache: 'no-store',
       });
-      if (!response.ok) throw new Error('Token balance provider unavailable');
-      const body = await response.json() as { status?: unknown; result?: unknown };
-      if (body.status !== '1' || !Array.isArray(body.result)) throw new Error('Token balance provider unavailable');
+      if (!response.ok) throw new Error(`Routescan HTTP ${response.status}`);
+      const body = await response.json() as { status?: unknown; result?: unknown; message?: unknown };
+      if (body.status !== '1' || !Array.isArray(body.result)) throw new Error(`Routescan status ${String(body.status)} ${String(body.message || '')}`.trim());
       return normalizeTokenBalanceRows(body.result);
     } catch (error) {
       lastError = error;
@@ -63,7 +68,15 @@ async function fetchRoutescanTokenBalances(params: URLSearchParams) {
     }
   }
   // Routescan can reject the Worker while Ethplorer still lists the current balances. Prices are not copied.
-  if ((params.get('page') || '1') === '1') return fetchEthplorerTokenBalances(address.toLowerCase());
+  if ((params.get('page') || '1') === '1') {
+    try {
+      return await fetchEthplorerTokenBalances(address.toLowerCase());
+    } catch (error) {
+      const routescan = lastError instanceof Error ? lastError.message : 'Routescan failed';
+      const ethplorer = error instanceof Error ? error.message : 'Ethplorer failed';
+      throw new Error(`${routescan}; ${ethplorer}`);
+    }
+  }
   throw lastError instanceof Error ? lastError : new Error('Token balance provider unavailable');
 }
 
@@ -153,8 +166,9 @@ export async function GET(request: NextRequest) {
     if (cache.size >= 500) cache.delete(cache.keys().next().value!);
     cache.set(cacheKey, { data, timestamp: Date.now() });
     return NextResponse.json(data);
-  } catch {
+  } catch (error) {
     // Expected provider outages are handled by the UI, not console-error overlays.
+    void error;
     return NextResponse.json({ error: 'Transaction history is temporarily unavailable. Try again shortly.', code: 'HISTORY_UNAVAILABLE', retryable: true }, { status: 503, headers: { 'Retry-After': '5' } });
   } finally {
     inflight.delete(cacheKey);

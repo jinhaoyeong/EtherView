@@ -802,7 +802,7 @@ export class WalletAPI {
           .filter((addr: string) => !!addr)
           .filter((addr: string, idx: number, arr: string[]) => arr.indexOf(addr) === idx)
           // The balance list is roughly value ordered. Price that prefix, not thousands of dust tokens.
-          .filter((addr: string) => (balanceOrder.get(addr) ?? 100000) < 240 || !!ETHEREUM_TOKEN_WHITELIST[addr]);
+          .filter((addr: string) => (balanceOrder.get(addr) ?? 100000) < 240 || !!ETHEREUM_TOKEN_WHITELIST[addr] || addr === '0x28561b8a2360f463011c16b6cc0b0cbef8dbbcad' || addr === '0x232ce3bd40fcd6f80f3d55a522d03f25df784ee2');
 
         if (needPricingAddrs.length > 0) {
           try {

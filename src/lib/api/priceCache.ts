@@ -421,14 +421,14 @@ export class PriceCache {
     }
 
     const start = Date.now();
-    const BUDGET_MS = 40000;
+    const BUDGET_MS = 70000;
     let nextChunk = 0;
     const runChunk = async (chunk: string[]) => {
       for (let attempt = 0; attempt < 2; attempt++) {
         let failed = false;
         try {
           const origin = typeof window !== 'undefined' ? window.location.origin : (process.env.NEXTAUTH_URL || `http://localhost:${process.env.PORT || 3000}`);
-          const res = await fetch(`${origin}/api/price-proxy?type=token&addresses=${chunk.join(',')}`, { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(35000) })
+          const res = await fetch(`${origin}/api/price-proxy?type=token&addresses=${chunk.join(',')}`, { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(50000) })
           if (!res.ok) failed = true;
           if (res.ok) {
             const data = await res.json()

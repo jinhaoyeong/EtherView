@@ -7,11 +7,12 @@ import { isEthereumAddress } from './request-validation';
  *
  * https://github.com/blockscout/blockscout-api-v2-swagger/blob/main/swagger.yaml
  */
-const ORIGIN = 'https://eth.blockscout.com';
-const MAX_RECORDS = 300;
-const MAX_PAGES = 6;
-const TOTAL_TIMEOUT_MS = 20_000;
-const PAGE_TIMEOUT_MS = 8_000;
+const PUBLIC_ORIGIN = 'https://eth.blockscout.com';
+const AUTH_ORIGIN = 'https://api.blockscout.com';
+const MAX_RECORDS = 1200;
+const MAX_PAGES = 24;
+const TOTAL_TIMEOUT_MS = 40_000;
+const PAGE_TIMEOUT_MS = 12_000;
 const CURSOR_KEYS = new Set(['block_number', 'index', 'items_count', 'batch_log_index', 'batch_block_hash', 'batch_transaction_hash', 'index_in_batch']);
 type RecordData = Record<string, unknown>;
 
@@ -36,7 +37,7 @@ export interface ExplorerHistoryResponse {
   status: '1';
   message: 'OK';
   result: ExplorerHistoryRecord[];
-  source: 'blockscout';
+  source: 'blockscout' | 'routescan' | 'rpc';
   partial: boolean;
   limit: number;
 }
@@ -108,17 +109,42 @@ type Snapshot = {
 };
 const snapshots = new Map<string, Snapshot>();
 
+function blockscoutApiKey(): string {
+  if (typeof window !== 'undefined') return '';
+  return process.env.BLOCKSCOUT_API_KEY || '';
+}
+
+function historyOrigin(): string {
+  return blockscoutApiKey() ? AUTH_ORIGIN : PUBLIC_ORIGIN;
+}
+
+function historyHeaders(): Record<string, string> {
+  const headers: Record<string, string> = typeof window === 'undefined'
+    ? { Accept: 'application/json', 'User-Agent': 'EtherView/1.0' }
+    : { Accept: 'application/json' };
+  const apiKey = blockscoutApiKey();
+  // The key stays in the Authorization header and is never copied into the URL.
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  return headers;
+}
+
 async function loadSnapshotPage(baseUrl: URL, snapshot: Snapshot, timeout: number): Promise<void> {
   const url = new URL(baseUrl);
   for (const [key, value] of snapshot.next ?? []) url.searchParams.set(key, value);
   try {
-    const response = await fetch(url, {
-      headers: typeof window === 'undefined'
-        ? { Accept: 'application/json', 'User-Agent': 'EtherView/1.0' }
-        : { Accept: 'application/json' },
+    let response = await fetch(url, {
+      headers: historyHeaders(),
       signal: AbortSignal.timeout(Math.min(PAGE_TIMEOUT_MS, timeout)),
       cache: 'no-store',
     });
+    if (response.status === 429) {
+      await new Promise(resolve => setTimeout(resolve, 800));
+      response = await fetch(url, {
+        headers: historyHeaders(),
+        signal: AbortSignal.timeout(Math.min(PAGE_TIMEOUT_MS, timeout)),
+        cache: 'no-store',
+      });
+    }
     if (!response.ok) throw new Error('Public history provider unavailable');
     const body = asRecord(await response.json());
     if (!body || !Array.isArray(body.items)) throw new Error('Invalid public history response');
@@ -162,6 +188,95 @@ async function loadSnapshotPage(baseUrl: URL, snapshot: Snapshot, timeout: numbe
   }
 }
 
+const TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+const RPC_URL = 'https://cloudflare-eth.com';
+let rpcSnapshot: { address: string; action: string; records: ExplorerHistoryRecord[]; expires: number } | null = null;
+
+async function rpcCall(method: string, params: unknown[]): Promise<unknown> {
+  const response = await fetch(RPC_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': 'EtherView/1.0' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    signal: AbortSignal.timeout(8000),
+    cache: 'no-store',
+  });
+  if (!response.ok) throw new Error('RPC unavailable');
+  const body = asRecord(await response.json());
+  if (!body || body.error || body.result === undefined) throw new Error('RPC unavailable');
+  return body.result;
+}
+
+async function fetchRpcTransferHistory(params: URLSearchParams): Promise<ExplorerHistoryResponse | null> {
+  const address = params.get('address');
+  const action = params.get('action');
+  if (!isEthereumAddress(address) || action !== 'tokentx') return null;
+  const page = Number(params.get('page') || 1);
+  const offset = Number(params.get('offset') || 50);
+  const wallet = address.toLowerCase();
+  try {
+    if (!rpcSnapshot || rpcSnapshot.address !== wallet || rpcSnapshot.action !== action || Date.now() > rpcSnapshot.expires) {
+      const latestHex = await rpcCall('eth_blockNumber', []);
+      if (typeof latestHex !== 'string') return null;
+      const latest = Number.parseInt(latestHex, 16);
+      const topicAddress = `0x${wallet.slice(2).padStart(64, '0')}`;
+      const logs: RecordData[] = [];
+      const windows = 24;
+      for (let i = 0; i < windows; i++) {
+        const end = latest - i * 800;
+        const start = Math.max(0, end - 799);
+        for (const topics of [[TRANSFER_TOPIC, null, topicAddress], [TRANSFER_TOPIC, topicAddress]]) {
+          const result = await rpcCall('eth_getLogs', [{ fromBlock: `0x${start.toString(16)}`, toBlock: `0x${end.toString(16)}`, topics }]);
+          if (Array.isArray(result)) {
+            for (const item of result) {
+              const log = asRecord(item);
+              if (log) logs.push(log);
+            }
+          }
+        }
+      }
+      const contracts = Array.from(new Set(logs.map(log => typeof log.address === 'string' ? log.address.toLowerCase() : '').filter(addr => isEthereumAddress(addr))));
+      const decimals = new Map<string, string>();
+      for (const contract of contracts.slice(0, 200)) {
+        try {
+          const raw = await rpcCall('eth_call', [{ to: contract, data: '0x313ce567' }, 'latest']);
+          const value = typeof raw === 'string' ? Number.parseInt(raw, 16) : NaN;
+          decimals.set(contract, Number.isInteger(value) && value >= 0 && value <= 255 ? String(value) : '18');
+        } catch {
+          decimals.set(contract, '18');
+        }
+      }
+      const records: ExplorerHistoryRecord[] = [];
+      for (const log of logs) {
+        const contract = typeof log.address === 'string' ? log.address.toLowerCase() : '';
+        const topics = Array.isArray(log.topics) ? log.topics : [];
+        if (!isEthereumAddress(contract) || topics.length < 3) continue;
+        const from = `0x${String(topics[1]).slice(-40)}`;
+        const to = `0x${String(topics[2]).slice(-40)}`;
+        const value = typeof log.data === 'string' ? BigInt(log.data).toString() : '0';
+        records.push({
+          hash: typeof log.transactionHash === 'string' ? log.transactionHash : '',
+          blockNumber: String(Number.parseInt(String(log.blockNumber || '0x0'), 16)),
+          timeStamp: '0',
+          from,
+          to,
+          value,
+          contractAddress: contract,
+          tokenSymbol: 'TOKEN',
+          tokenName: 'Token',
+          tokenDecimal: decimals.get(contract) || '18',
+          logIndex: typeof log.logIndex === 'string' ? String(Number.parseInt(log.logIndex, 16)) : undefined,
+        });
+      }
+      records.sort((a, b) => Number(b.blockNumber) - Number(a.blockNumber));
+      rpcSnapshot = { address: wallet, action, records, expires: Date.now() + 30_000 };
+    }
+    const start = (page - 1) * offset;
+    return { status: '1', message: 'OK', result: rpcSnapshot.records.slice(start, start + offset), source: 'rpc', partial: false, limit: MAX_RECORDS };
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchPublicHistory(params: URLSearchParams): Promise<ExplorerHistoryResponse> {
   const address = params.get('address');
   const action = params.get('action');
@@ -173,7 +288,10 @@ export async function fetchPublicHistory(params: URLSearchParams): Promise<Explo
   const start = (page - 1) * offset;
   if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(offset) || offset < 1 || start >= MAX_RECORDS) throw new Error('Public history window exceeded');
   const wanted = Math.min(page * offset, MAX_RECORDS);
-  const url = new URL(`/api/v2/addresses/${address.toLowerCase()}/${action === 'txlist' ? 'transactions' : 'token-transfers'}`, ORIGIN);
+  const path = historyOrigin() === AUTH_ORIGIN
+    ? `/1/api/v2/addresses/${address.toLowerCase()}/${action === 'txlist' ? 'transactions' : 'token-transfers'}`
+    : `/api/v2/addresses/${address.toLowerCase()}/${action === 'txlist' ? 'transactions' : 'token-transfers'}`;
+  const url = new URL(path, historyOrigin());
   if (action === 'tokentx') {
     url.searchParams.set('type', 'ERC-20');
     const contract = params.get('contractaddress');
@@ -203,9 +321,60 @@ export async function fetchPublicHistory(params: URLSearchParams): Promise<Explo
     try { await snapshot.inflight; }
     catch { failedAfterPartial = true; break; }
   }
-  if (snapshot.records.length === 0 && failedAfterPartial) throw new Error('Public history provider unavailable');
+  if (snapshot.records.length === 0 && failedAfterPartial) {
+    const fallback = await fetchRoutescanHistory(params) || (page === 1 ? await fetchRpcTransferHistory(params) : null);
+    if (fallback) return fallback;
+    throw new Error('Public history provider unavailable');
+  }
   const minBlock = params.get('startblock');
   const maxBlock = params.get('endblock');
   const filtered = snapshot.records.filter(record => (!minBlock || Number(record.blockNumber) >= Number(minBlock)) && (!maxBlock || Number(record.blockNumber) <= Number(maxBlock)));
   return { status: '1', message: 'OK', result: filtered.slice(start, page * offset), source: 'blockscout', partial: failedAfterPartial || snapshot.truncated, limit: MAX_RECORDS };
+}
+
+let routescanRetryAt = 0;
+
+async function fetchRoutescanHistory(params: URLSearchParams): Promise<ExplorerHistoryResponse | null> {
+  if (Date.now() < routescanRetryAt) return null;
+  const address = params.get('address');
+  const action = params.get('action');
+  if (!isEthereumAddress(address) || (action !== 'txlist' && action !== 'tokentx')) return null;
+  const url = new URL('https://api.routescan.io/v2/network/mainnet/evm/1/etherscan/api');
+  url.searchParams.set('module', 'account');
+  url.searchParams.set('action', action);
+  url.searchParams.set('address', address.toLowerCase());
+  url.searchParams.set('page', params.get('page') || '1');
+  url.searchParams.set('offset', params.get('offset') || '50');
+  url.searchParams.set('sort', 'desc');
+  const contract = params.get('contractaddress');
+  if (contract && isEthereumAddress(contract)) url.searchParams.set('contractaddress', contract.toLowerCase());
+  try {
+    let response: Response | null = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      response = await fetch(url, {
+        headers: { Accept: 'application/json', 'User-Agent': 'EtherView/1.0' },
+        signal: AbortSignal.timeout(PAGE_TIMEOUT_MS),
+        cache: 'no-store',
+      });
+      if (response.ok || (response.status !== 429 && response.status < 500)) break;
+      if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
+    }
+    if (!response || !response.ok) {
+      routescanRetryAt = Date.now() + 1_000;
+      return null;
+    }
+    const body = asRecord(await response.json());
+    if (!body || body.status !== '1' || !Array.isArray(body.result)) {
+      routescanRetryAt = Date.now() + 1_000;
+      return null;
+    }
+    const result = body.result.flatMap(item => {
+      const record = asRecord(item);
+      if (!record || typeof record.hash !== 'string') return [];
+      return [record as unknown as ExplorerHistoryRecord];
+    });
+    return { status: '1', message: 'OK', result, source: 'routescan', partial: false, limit: MAX_RECORDS };
+  } catch {
+    return null;
+  }
 }

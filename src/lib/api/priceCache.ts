@@ -4,6 +4,7 @@
  */
 
 import { getDexTokenQuote } from '@/lib/providers/dexscreener'
+import { isWhitelisted } from '@/lib/config/tokenWhitelist'
 
 export interface TokenPrice {
   symbol: string;
@@ -14,6 +15,7 @@ export interface TokenPrice {
   confidence: number;
   lastUpdated: number;
   expiresAt: number;
+  liquidityUSD?: number;
 }
 
 export interface ProviderInfo {
@@ -29,6 +31,7 @@ export class PriceCache {
   private ethPrice: number | null = null;
   private ethPriceUpdatedAt = 0;
   private ethRequest: Promise<number> | null = null;
+  private tokenBatchTail: Promise<void> = Promise.resolve();
   private sessionStartTime: number = Date.now();
   private providerStats = new Map<string, { successCount: number; errorCount: number; avgLatency: number }>();
 
@@ -39,6 +42,8 @@ export class PriceCache {
     'dexscreener': 5 * 60 * 1000, // 5 minutes for Dexscreener (more volatile)
     'coinbase': 2 * 60 * 1000,   // 2 minutes for Coinbase
     'cryptocompare': 2 * 60 * 1000, // 2 minutes for CryptoCompare
+    'listing': 5 * 60 * 1000,     // 5 minutes for listing-provider quotes
+    'llama': 5 * 60 * 1000,       // 5 minutes for DefiLlama quotes
     'fixed': 60 * 60 * 1000       // 1 hour for fixed prices (stablecoins)
   };
 
@@ -169,10 +174,19 @@ export class PriceCache {
   /**
    * Cache a token price with proper expiration
    */
-  private cacheTokenPrice(symbol: string, address: string | undefined, price: number, source: string, confidence: number): void {
+  rememberObservedPrice(symbol: string, address: string, price: number, source: string = 'listing', confidence: number = 0.6): void {
+    if (!address || !(typeof price === 'number' && Number.isFinite(price) && price > 0)) return;
+    this.cacheTokenPrice(symbol, address, price, source, confidence);
+  }
+
+  private cacheTokenPrice(symbol: string, address: string | undefined, price: number, source: string, confidence: number, liquidityUSD?: number): void {
     const cacheKey = address ? `${address.toLowerCase()}` : symbol.toLowerCase();
     const now = Date.now();
     const cacheDuration = this.CACHE_DURATION[source as keyof typeof this.CACHE_DURATION] || 5 * 60 * 1000;
+    const previous = this.prices.get(cacheKey);
+    const keptLiquidity = typeof liquidityUSD === 'number' && liquidityUSD > 0
+      ? liquidityUSD
+      : previous?.liquidityUSD;
 
     const tokenPrice: TokenPrice = {
       symbol,
@@ -182,7 +196,8 @@ export class PriceCache {
       source,
       confidence,
       lastUpdated: now,
-      expiresAt: now + cacheDuration
+      expiresAt: now + cacheDuration,
+      liquidityUSD: keptLiquidity
     };
 
     this.prices.set(cacheKey, tokenPrice);
@@ -378,14 +393,19 @@ export class PriceCache {
   }
 
   async fetchTokenPricesByAddress(addresses: string[]): Promise<Record<string, number>> {
+    const run = this.tokenBatchTail.then(() => this.loadTokenPricesByAddress(addresses));
+    this.tokenBatchTail = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  private async loadTokenPricesByAddress(addresses: string[]): Promise<Record<string, number>> {
     const normalized = Array.from(new Set(addresses.filter(Boolean).map(a => a.toLowerCase())));
     const result: Record<string, number> = {};
     const missing: string[] = [];
 
-    // Check cache first
     for (const addr of normalized) {
       const cached = this.prices.get(addr);
-      if (cached && this.isPriceValid(cached)) {
+      if (cached && this.isPriceValid(cached) && ((cached.liquidityUSD || 0) >= 5000 || isWhitelisted(addr, 1))) {
         result[addr] = cached.priceUSD;
       } else {
         missing.push(addr);
@@ -394,56 +414,70 @@ export class PriceCache {
 
     if (missing.length === 0) return result;
 
-    // Process in smaller batches with rate limiting and time budget
     const chunks: string[][] = [];
-    const batchSize = 20;
+    const batchSize = 8;
     for (let i = 0; i < missing.length; i += batchSize) {
       chunks.push(missing.slice(i, i + batchSize));
     }
 
     const start = Date.now();
-    const BUDGET_MS = 8000;
-    for (const chunk of chunks) {
-      try {
-        const origin = typeof window !== 'undefined' ? window.location.origin : (process.env.NEXTAUTH_URL || `http://localhost:${process.env.PORT || 3000}`);
-        const res = await fetch(`${origin}/api/price-proxy?type=token&addresses=${chunk.join(',')}`, { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(5000) })
-        if (res.ok) {
-          const data = await res.json()
-          for (const addr of chunk) {
-            const entry = data[addr.toLowerCase()]
-            const p = entry && typeof entry.usd === 'number' ? entry.usd : 0
-            if (p > 0) {
-              const now = Date.now()
-              const src = entry.source || 'proxy'
-              const ttl = this.CACHE_DURATION[src as keyof typeof this.CACHE_DURATION] || 5 * 60 * 1000
-              this.prices.set(
-                addr.toLowerCase(),
-                {
-                  symbol: '',
-                  address: addr.toLowerCase(),
-                  priceUSD: p,
-                  timestamp: Date.now(),
-                  source: src,
-                  confidence: typeof entry?.confidence === 'number' ? entry.confidence : 0.5,
-                  lastUpdated: now,
-                  expiresAt: now + ttl,
-                }
-              )
-              result[addr.toLowerCase()] = p
-            } else {
-              result[addr.toLowerCase()] = 0
+    const BUDGET_MS = 18000;
+    let nextChunk = 0;
+    const runChunk = async (chunk: string[]) => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        let failed = false;
+        try {
+          const origin = typeof window !== 'undefined' ? window.location.origin : (process.env.NEXTAUTH_URL || `http://localhost:${process.env.PORT || 3000}`);
+          const res = await fetch(`${origin}/api/price-proxy?type=token&addresses=${chunk.join(',')}`, { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(14000) })
+          if (!res.ok) failed = true;
+          if (res.ok) {
+            const data = await res.json()
+            for (const addr of chunk) {
+              const entry = data[addr.toLowerCase()]
+              const p = entry && typeof entry.usd === 'number' ? entry.usd : 0
+              if (p > 0) {
+                const now = Date.now()
+                const src = entry.source || 'proxy'
+                const ttl = this.CACHE_DURATION[src as keyof typeof this.CACHE_DURATION] || 5 * 60 * 1000
+                const previous = this.prices.get(addr.toLowerCase())
+                const nextLiquidity = typeof entry?.liquidityUsd === 'number' && entry.liquidityUsd > 0 ? entry.liquidityUsd : undefined
+                const keptLiquidity = Math.max(previous?.liquidityUSD || 0, nextLiquidity || 0) || undefined
+                this.prices.set(
+                  addr.toLowerCase(),
+                  {
+                    symbol: '',
+                    address: addr.toLowerCase(),
+                    priceUSD: p,
+                    timestamp: Date.now(),
+                    source: src,
+                    confidence: typeof entry?.confidence === 'number' ? entry.confidence : 0.5,
+                    lastUpdated: now,
+                    expiresAt: now + ttl,
+                    liquidityUSD: keptLiquidity,
+                  }
+                )
+                result[addr.toLowerCase()] = p
+              } else if (!(result[addr.toLowerCase()] > 0)) {
+                result[addr.toLowerCase()] = 0
+              }
             }
           }
+        } catch {
+          failed = true;
         }
-      } catch {}
-      if (chunks.indexOf(chunk) < chunks.length - 1) {
-        await new Promise(resolve => setTimeout(resolve, 500));
+        // A successful batch with no quotes is a finished lookup, not a retry.
+        if (!failed || attempt === 1 || Date.now() - start > BUDGET_MS) break;
+        await new Promise(resolve => setTimeout(resolve, 800));
       }
-      if (Date.now() - start > BUDGET_MS) {
-        break;
+    };
+    const workers = Array.from({ length: Math.min(3, chunks.length) }, async () => {
+      while (nextChunk < chunks.length && Date.now() - start <= BUDGET_MS) {
+        const chunk = chunks[nextChunk++];
+        await runChunk(chunk);
       }
-    }
-    
+    });
+    await Promise.all(workers);
+
     return result;
   }
 

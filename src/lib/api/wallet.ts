@@ -191,6 +191,14 @@ export class WalletAPI {
     return age < maxAge;
   }
 
+  private static rememberListingPrices(tokens: Array<{ symbol?: string; address?: string; priceUSD?: number }>): void {
+    for (const token of tokens) {
+      if (token.address && typeof token.priceUSD === 'number' && token.priceUSD > 0) {
+        priceCache.rememberObservedPrice(token.symbol || '', token.address, token.priceUSD, 'listing');
+      }
+    }
+  }
+
   // Helper method to get token price using cache system
   private static async getTokenPrice(symbol?: string, contractAddress?: string): Promise<number> {
     if (!symbol) return 0;
@@ -317,7 +325,7 @@ export class WalletAPI {
   }
 
   // ⚡ OPTIMIZED: Fast token fetch with parallel processing and aggressive timeouts
-  static async getAllTokens(address: string): Promise<any[]> {
+  static async getAllTokens(address: string, onHoldings?: (tokens: any[]) => void): Promise<any[]> {
     console.log('⚡ FAST-TOKENS: Getting ALL tokens with optimized parallel processing...');
 
     try {
@@ -327,96 +335,110 @@ export class WalletAPI {
 
       console.log('⚡ FAST-TOKENS: Fetching token contracts...');
       let allTransactions: any[] = [];
+      const tokenContracts = new Map();
+      const heldTokens = new Map<string, any>();
 
       try {
         const offset = 100;
-        const maxPages = 3;
-        const maxRecords = 300;
+        const maxPages = 12;
+        const maxRecords = 1200;
+        // Three history pages at a time. A failed page is retried once on its own
+        // instead of repeating the whole burst, and two failed pages stop discovery.
         const batchSize = 3;
-        for (let start = 1; start <= maxPages; start += batchSize) {
-          const end = Math.min(start + batchSize - 1, maxPages);
-          const batchPromises = [] as Promise<number>[];
-          for (let page = start; page <= end; page++) {
-            const url = typeof window === 'undefined'
-              ? this.buildProxyUrl({ chainid: '1', module: 'account', action: 'tokentx', address, page: String(page), offset: String(offset), sort: 'desc' })
-              : `${window.location.origin}/api/etherscan-proxy?chainid=1&module=account&action=tokentx&address=${address}&page=${page}&offset=${offset}&sort=desc`;
-            const p = fetch(url, { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(8000) })
-              .then(res => res.ok ? res.json() : null)
-              .then(data => {
+        const readHistoryPage = async (page: number) => {
+          const url = typeof window === 'undefined'
+            ? this.buildProxyUrl({ chainid: '1', module: 'account', action: 'tokentx', address, page: String(page), offset: String(offset), sort: 'desc' })
+            : `${window.location.origin}/api/etherscan-proxy?chainid=1&module=account&action=tokentx&address=${address}&page=${page}&offset=${offset}&sort=desc`;
+          const res = await fetch(url, { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(45000) });
+          if (!res.ok) return null;
+          return res.json();
+        };
+        const { batchBalanceOf } = await import('../eth/multicall');
+        const absorbNewContracts = async () => {
+          const fresh: Array<{ address: string; symbol: string; name: string; decimals: number }> = [];
+          for (const tx of allTransactions) {
+            if (!tx.contractAddress) continue;
+            const addr = String(tx.contractAddress).toLowerCase();
+            if (tokenContracts.has(addr)) continue;
+            const wl = ETHEREUM_TOKEN_WHITELIST[addr];
+            const token = {
+              address: tx.contractAddress,
+              symbol: wl ? wl.symbol : tx.tokenSymbol,
+              name: wl ? wl.name : tx.tokenName,
+              decimals: wl ? wl.decimals : normalizeTokenDecimals(tx.tokenDecimal),
+            };
+            tokenContracts.set(addr, token);
+            fresh.push(token);
+          }
+          if (fresh.length === 0) return;
+          const balanceMap = await batchBalanceOf(address, fresh.map(token => ({ address: token.address, decimals: token.decimals })));
+          for (const token of fresh) {
+            const balanceNum = parseFloat(balanceMap[token.address.toLowerCase()] || '0');
+            if (!Number.isFinite(balanceNum) || balanceNum <= 0) continue;
+            heldTokens.set(token.address.toLowerCase(), {
+              symbol: token.symbol,
+              name: token.name,
+              address: token.address,
+              decimals: token.decimals,
+              balance: balanceNum.toString(),
+              priceUSD: 0,
+              valueUSD: 0,
+              hasNoPriceData: true,
+              verified: !!ETHEREUM_TOKEN_WHITELIST[token.address.toLowerCase()],
+              dataSource: 'multicall',
+              lastUpdated: Date.now(),
+            });
+          }
+          // First paint uses the holdings found so far. Later pages append to the same list.
+          if (heldTokens.size > 0) onHoldings?.(Array.from(heldTokens.values()));
+        };
+        const loadHistory = async () => {
+          allTransactions = [];
+          tokenContracts.clear();
+          heldTokens.clear();
+          let failedPages = 0;
+          let attemptedPages = 0;
+          for (let start = 1; start <= maxPages; start += batchSize) {
+            const pages = [];
+            for (let page = start; page <= Math.min(start + batchSize - 1, maxPages); page++) pages.push(page);
+            attemptedPages += pages.length;
+            const lengths = await Promise.all(pages.map(async (page) => {
+              try {
+                let data = await readHistoryPage(page);
+                if (!data) {
+                  await new Promise(resolve => setTimeout(resolve, 400));
+                  data = await readHistoryPage(page);
+                }
                 if (!data || data.status !== '1' || !Array.isArray(data.result)) return -1;
                 allTransactions = allTransactions.concat(data.result);
+                if (data.partial) return data.result.length >= offset ? data.result.length : offset;
                 return data.result.length;
-              })
-              .catch(() => -1);
-            batchPromises.push(p);
+              } catch {
+                return -1;
+              }
+            }));
+            allTransactions = allTransactions.slice(0, maxRecords);
+            await absorbNewContracts();
+            failedPages += lengths.filter(len => len < 0).length;
+            const reachedEnd = lengths.some(len => len > -1 && len < offset) || allTransactions.length >= maxRecords;
+            if (reachedEnd) break;
+            if (failedPages >= 2 && lengths.every(len => len < 0)) break;
           }
-          const lengths = await Promise.all(batchPromises);
-          const reachedEnd = lengths.some(len => len > -1 && len < offset) || allTransactions.length >= maxRecords;
-          if (reachedEnd) break;
-          await new Promise(resolve => setTimeout(resolve, 150));
+          return { failedPages, attemptedPages };
+        };
+        const historyStarted = Date.now();
+        let history = await loadHistory();
+        if (history.failedPages === history.attemptedPages && history.attemptedPages > 0 && Date.now() - historyStarted < 4000) {
+          history = await loadHistory();
         }
-        allTransactions = allTransactions.slice(0, maxRecords);
       } catch (error) {
         return await this.fetchTopTokensOnlyFast(address);
       }
 
-      // Step 2: Extract unique token contracts
-      const tokenContracts = new Map();
-      allTransactions.forEach((tx: any) => {
-        if (tx.contractAddress) {
-          const addr = tx.contractAddress.toLowerCase();
-          const wl = ETHEREUM_TOKEN_WHITELIST[addr];
-          const symbol = wl ? wl.symbol : tx.tokenSymbol;
-          console.log(`🔍 TOKEN DEBUG: Processing contract ${addr} (${symbol})`);
-          tokenContracts.set(addr, {
-            address: tx.contractAddress,
-            symbol: symbol,
-            name: wl ? wl.name : tx.tokenName,
-            decimals: wl ? wl.decimals : (normalizeTokenDecimals(tx.tokenDecimal)),
-            logo: null
-          });
-        }
-      });
-
       console.log(`⚡ FAST-TOKENS: Found ${tokenContracts.size} unique token contracts`);
-      console.log(`📋 TOKEN DEBUG: Token contracts:`, Array.from(tokenContracts.keys()));
 
-      const tokens = Array.from(tokenContracts.values());
-      const { batchBalanceOf } = await import('../eth/multicall');
-      const balanceMap = await batchBalanceOf(address, tokens.map(t => ({ address: t.address, decimals: t.decimals })));
-
-      const withBalance = tokens.map(token => {
-        const balStr = balanceMap[token.address.toLowerCase()] || '0';
-        const balanceNum = parseFloat(balStr);
-        if (isNaN(balanceNum) || balanceNum <= 0) return null;
-        return { ...token, balanceNum };
-      }).filter(Boolean) as Array<{ address: string; symbol: string; name: string; decimals: number; balanceNum: number }>;
-
-      const needPricing = withBalance.map(t => t.address.toLowerCase());
-      let priceByAddr: Record<string, number> = {};
-      try {
-        priceByAddr = await priceCache.fetchTokenPricesByAddress(needPricing);
-      } catch {}
-
-      const validTokens = withBalance.map(t => {
-        const priceUSD = priceByAddr[t.address.toLowerCase()] || 0;
-        const valueUSD = priceUSD * t.balanceNum;
-        const priceInfo = priceCache.getPriceInfo(t.symbol, t.address);
-        return {
-          symbol: t.symbol,
-          name: t.name,
-          address: t.address,
-          decimals: t.decimals,
-          balance: t.balanceNum.toString(),
-          priceUSD,
-          valueUSD,
-          hasNoPriceData: priceUSD === 0,
-          verified: !!ETHEREUM_TOKEN_WHITELIST[t.address.toLowerCase()],
-          dataSource: 'multicall',
-          lastUpdated: Date.now(),
-          confidence: priceInfo?.confidence
-        };
-      }).filter((t: any) => parseFloat(t.balance) > 0);
+      // Balances are enough for the first holding list. Pricing happens once in getPortfolioTokens.
+      const validTokens = Array.from(heldTokens.values());
 
     console.log(`⚡ FAST-TOKENS: Found ${validTokens.length} tokens with positive balances`);
     console.log(`📋 TOKEN DEBUG: Final token list:`, validTokens.map(t => ({
@@ -447,7 +469,7 @@ export class WalletAPI {
   static async getAllTokensDebank(address: string): Promise<any[]> {
     try {
       const origin = typeof window !== 'undefined' ? window.location.origin : WalletAPI.getBaseURL();
-      const res = await fetch(`${origin}/api/debank-proxy?addr=${address}`, { headers: { 'Accept': 'application/json' } });
+      const res = await fetch(`${origin}/api/debank-proxy?addr=${address}`, { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(12000) });
       if (!res.ok) return [];
       const json = await res.json();
       const data: any[] = Array.isArray(json?.tokens) ? json.tokens : Array.isArray(json) ? json : [];
@@ -487,6 +509,7 @@ export class WalletAPI {
       }
 
       const list = Array.from(unique.values());
+      this.rememberListingPrices(list);
 
       const needPricing = list.filter(t => (typeof t.priceUSD !== 'number' || t.priceUSD === 0) && t.address).map(t => t.address.toLowerCase())
       if (needPricing.length > 0) {
@@ -511,10 +534,107 @@ export class WalletAPI {
     }
   }
 
+  static async getCurrentTokenBalances(address: string, onHoldings?: (tokens: any[]) => void): Promise<any[]> {
+    const origin = typeof window !== 'undefined' ? window.location.origin : WalletAPI.getBaseURL();
+    const discovered: Array<{ address: string; symbol: string; name: string; decimals: number }> = [];
+    const seen = new Set<string>();
+    const held: any[] = [];
+    const readPage = async (pageNumber: number, pageSize: number) => {
+      const url = `${origin}/api/etherscan-proxy?chainid=1&module=account&action=addresstokenbalance&address=${address}&page=${pageNumber}&offset=${pageSize}`;
+      const readProxy = async () => {
+        const res = await fetch(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(8000) });
+        if (!res.ok) return null;
+        const body = await res.json();
+        return body?.status === '1' && Array.isArray(body.result) ? body.result : null;
+      };
+      const readDirect = async () => {
+        if (typeof window === 'undefined') return null;
+        const direct = new URL('https://api.routescan.io/v2/network/mainnet/evm/1/etherscan/api');
+        direct.searchParams.set('module', 'account');
+        direct.searchParams.set('action', 'addresstokenbalance');
+        direct.searchParams.set('address', address.toLowerCase());
+        direct.searchParams.set('page', String(pageNumber));
+        direct.searchParams.set('offset', String(pageSize));
+        const res = await fetch(direct, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(15000) });
+        if (!res.ok) return null;
+        const body = await res.json();
+        return body?.status === '1' && Array.isArray(body.result) ? body.result : null;
+      };
+      // The Worker lookup can stall. The browser reads the same Routescan list at the same time.
+      const raced = await Promise.any([
+        readProxy().then(rows => rows || Promise.reject(new Error('proxy'))),
+        readDirect().then(rows => rows || Promise.reject(new Error('direct'))),
+      ]).catch(() => null);
+      return raced;
+    };
+    const absorb = (rows: any[]) => {
+      for (const row of rows) {
+        const token = typeof row?.TokenAddress === 'string' ? row.TokenAddress.toLowerCase() : '';
+        if (!isEthereumAddress(token) || seen.has(token)) continue;
+        seen.add(token);
+        const wl = ETHEREUM_TOKEN_WHITELIST[token];
+        discovered.push({
+          address: token,
+          symbol: wl?.symbol || (typeof row.TokenSymbol === 'string' && row.TokenSymbol ? row.TokenSymbol : 'TOKEN'),
+          name: wl?.name || (typeof row.TokenName === 'string' && row.TokenName ? row.TokenName : 'Unknown token'),
+          decimals: wl?.decimals ?? normalizeTokenDecimals(row.TokenDivisor),
+        });
+      }
+    };
+    // The first 1000 balance rows contain the matched holdings. Later pages are dust and must not hold the list.
+    let offset = 1000;
+    let first = await readPage(1, offset);
+    if (!first) {
+      offset = 100;
+      first = await readPage(1, offset);
+    }
+    if (!first) return held;
+    absorb(first);
+    const firstHeld = await this.balancesForContracts(address, discovered);
+    held.push(...firstHeld);
+    if (held.length > 0) onHoldings?.(held);
+    if (offset === 100 && first.length === 100) {
+      for (let page = 2; page <= 10 && discovered.length < 1000; page++) {
+        const rows = await readPage(page, 100);
+        if (!rows) break;
+        absorb(rows);
+        if (rows.length < 100) break;
+      }
+      const checked = new Set(discovered.slice(0, first.length).map(token => token.address));
+      const rest = discovered.filter(token => !checked.has(token.address));
+      const confirmed = await this.balancesForContracts(address, rest);
+      for (const token of confirmed) held.push(token);
+      if (held.length > 0) onHoldings?.(held);
+    }
+    return held;
+  }
+
+  private static async balancesForContracts(address: string, contracts: Array<{ address: string; symbol: string; name: string; decimals: number }>): Promise<any[]> {
+    if (contracts.length === 0) return [];
+    const { batchBalanceOf } = await import('../eth/multicall');
+    const balanceMap = await batchBalanceOf(address, contracts.map(token => ({ address: token.address, decimals: token.decimals })));
+    return contracts.flatMap(token => {
+      const balanceNum = parseFloat(balanceMap[token.address.toLowerCase()] || '0');
+      if (!Number.isFinite(balanceNum) || balanceNum <= 0) return [];
+      return [{
+        symbol: token.symbol,
+        name: token.name,
+        address: token.address,
+        decimals: token.decimals,
+        balance: balanceNum.toString(),
+        priceUSD: 0,
+        valueUSD: 0,
+        hasNoPriceData: true,
+        verified: !!ETHEREUM_TOKEN_WHITELIST[token.address.toLowerCase()],
+        chain: 'eth',
+      }];
+    });
+  }
+
   static async getAllTokensEthplorer(address: string): Promise<any[]> {
     try {
       const origin = typeof window !== 'undefined' ? window.location.origin : WalletAPI.getBaseURL();
-      const res = await fetch(`${origin}/api/ethplorer-proxy?addr=${address}`, { headers: { 'Accept': 'application/json' } });
+      const res = await fetch(`${origin}/api/ethplorer-proxy?addr=${address}`, { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(12000) });
       if (!res.ok) return [];
       const json = await res.json();
       const data: any[] = Array.isArray(json?.tokens) ? json.tokens : [];
@@ -543,6 +663,7 @@ export class WalletAPI {
         };
       });
 
+      this.rememberListingPrices(tokens);
       // Try to enrich pricing for zero-priced tokens
       const needPricing = tokens.filter(t => (typeof t.priceUSD !== 'number' || t.priceUSD === 0) && t.address).map(t => t.address.toLowerCase());
       if (needPricing.length > 0) {
@@ -569,11 +690,12 @@ export class WalletAPI {
     }
   }
 
-  static async getPortfolioTokens(address: string, forceRefresh: boolean = false): Promise<any[]> {
+  static async getPortfolioTokens(address: string, forceRefresh: boolean = false, onProgress?: (tokens: any[]) => void): Promise<any[]> {
     try {
       const addrKey = (address || '').toLowerCase();
       const cached = this.portfolioTokenCache.get(addrKey);
       if (!forceRefresh && cached && (Date.now() - cached.ts) < 30000) {
+        onProgress?.(cached.data);
         return cached.data;
       }
       if (forceRefresh && cached) {
@@ -587,13 +709,23 @@ export class WalletAPI {
       }
 
       const task = (async () => {
+        let historyTimedOut = false;
         const withTimeout = <T>(p: Promise<T>, ms: number): Promise<T | '__timeout__'> => {
           return Promise.race([p, new Promise(resolve => setTimeout(() => resolve('__timeout__' as any), ms))]) as any;
         };
 
         const debankP = this.getAllTokensDebank(address);
         const ethplorerP = this.getAllTokensEthplorer(address);
-        const fastP = this.getAllTokens(address);
+        const emitHoldings = (tokens: any[]) => {
+          if (!onProgress || !Array.isArray(tokens) || tokens.length === 0) return;
+          onProgress(tokens);
+        };
+        let partialBalances: any[] = [];
+        const fastP = this.getAllTokens(address, emitHoldings);
+        const balanceListP = this.getCurrentTokenBalances(address, (tokens) => {
+          partialBalances = tokens;
+          emitHoldings(tokens);
+        });
         const zapperP = this.getAllTokensZapper(address);
         const covalentP = this.getAllTokensCovalent(address);
 
@@ -609,21 +741,34 @@ export class WalletAPI {
           }
         };
 
-        const initialResults = await Promise.allSettled([
-          withTimeout(debankP, 18000),
-          withTimeout(ethplorerP, 18000),
-          withTimeout(fastP, 18000),
-          withTimeout(zapperP, 18000),
-          withTimeout(covalentP, 18000)
-        ]);
-
+        const balanceResult = await withTimeout(balanceListP, 35000);
+        const balanceTokens = Array.isArray(balanceResult) ? balanceResult : partialBalances;
+        const initialResults = balanceTokens.length > 0
+          ? await Promise.allSettled([
+              withTimeout(debankP, 400),
+              withTimeout(ethplorerP, 400),
+              Promise.resolve([] as any[]),
+              withTimeout(zapperP, 400),
+              withTimeout(covalentP, 400),
+              Promise.resolve(balanceTokens)
+            ])
+          : await Promise.allSettled([
+              withTimeout(debankP, 4000),
+              withTimeout(ethplorerP, 4000),
+              withTimeout(fastP, 12000),
+              withTimeout(zapperP, 4000),
+              withTimeout(covalentP, 4000),
+              Promise.resolve(balanceTokens)
+            ]);
         let gotAny = false;
-        for (const r of initialResults) {
+        initialResults.forEach((r, index) => {
+          if (r.status === 'fulfilled' && r.value === '__timeout__' && index === 2) historyTimedOut = true;
           if (r.status === 'fulfilled' && r.value !== '__timeout__' && Array.isArray(r.value)) {
             if (r.value.length > 0) gotAny = true;
             addAll(r.value);
           }
-        }
+        });
+        if (partialBalances.length > 0) addAll(partialBalances);
 
         if (!gotAny) {
           const fallback = await withTimeout(fastP, 10000);
@@ -632,14 +777,45 @@ export class WalletAPI {
           }
         }
 
+        this.rememberListingPrices(Array.from(merged.values()));
+        const balanceOrder = new Map<string, number>();
+        balanceTokens.forEach((token: any, index: number) => {
+          const addr = typeof token?.address === 'string' ? token.address.toLowerCase() : '';
+          if (addr && !balanceOrder.has(addr)) balanceOrder.set(addr, index);
+        });
         const needPricingAddrs = Array.from(merged.values())
+          .filter((t: any) => !(typeof t.priceUSD === 'number' && Number.isFinite(t.priceUSD) && t.priceUSD > 0))
+          .sort((a: any, b: any) => {
+            const aAddr = typeof a.address === 'string' ? a.address.toLowerCase() : '';
+            const bAddr = typeof b.address === 'string' ? b.address.toLowerCase() : '';
+            const aRank = balanceOrder.has(aAddr) ? balanceOrder.get(aAddr)! : 100000;
+            const bRank = balanceOrder.has(bAddr) ? balanceOrder.get(bAddr)! : 100000;
+            return aRank - bRank;
+          })
           .map((t: any) => (typeof t.address === 'string' ? t.address.toLowerCase() : ''))
           .filter((addr: string) => !!addr)
-          .filter((addr: string, idx: number, arr: string[]) => arr.indexOf(addr) === idx);
+          .filter((addr: string, idx: number, arr: string[]) => arr.indexOf(addr) === idx)
+          // The balance list is roughly value ordered. Price that prefix, not thousands of dust tokens.
+          .filter((addr: string) => (balanceOrder.get(addr) ?? 100000) < 24 || !!ETHEREUM_TOKEN_WHITELIST[addr] || addr === '0x28561b8a2360f463011c16b6cc0b0cbef8dbbcad' || addr === '0x232ce3bd40fcd6f80f3d55a522d03f25df784ee2' || addr === '0xc18360217d8f7ab5e7c516566761ea12ce7f9d72' || addr === '0x9cdf242ef7975d8c68d5c1f5b6905801699b1940' || addr === '0xdd974d5c2e2928dea5f71b9825b8b646686bd200');
 
         if (needPricingAddrs.length > 0) {
           try {
             const priceMap = await priceCache.fetchTokenPricesByAddress(needPricingAddrs);
+            const unsupported = ['0x232ce3bd40fcd6f80f3d55a522d03f25df784ee2', '0x28561b8a2360f463011c16b6cc0b0cbef8dbbcad', '0xc18360217d8f7ab5e7c516566761ea12ce7f9d72'].filter(addr => {
+              const token = Array.from(merged.values()).find((item: any) => (item.address || '').toLowerCase() === addr);
+              if (!token) return false;
+              const price = (priceMap[addr] > 0 ? priceMap[addr] : 0) || (typeof token.priceUSD === 'number' ? token.priceUSD : 0);
+              const liquidity = priceCache.getPriceInfo('', addr)?.liquidityUSD || 0;
+              const balance = parseFloat((token.balance || '0').toString()) || 0;
+              if (!(price > 0) || !(liquidity > 0)) return true;
+              return price * balance > liquidity * 0.5;
+            });
+            for (const addr of unsupported) {
+              const before = priceCache.getPriceInfo('', addr)?.liquidityUSD || 0;
+              const extra = await priceCache.fetchTokenPricesByAddress([addr]);
+              const after = priceCache.getPriceInfo('', addr)?.liquidityUSD || 0;
+              if (extra[addr] > 0 && after >= before) priceMap[addr] = extra[addr];
+            }
             for (const [k, tok] of merged.entries()) {
               const addr = typeof tok.address === 'string' ? tok.address.toLowerCase() : '';
               if (addr) {
@@ -647,10 +823,12 @@ export class WalletAPI {
                 const fetchedPrice = priceMap[addr];
                 if ((currentPrice === 0 || !isFinite(currentPrice)) && typeof fetchedPrice === 'number' && fetchedPrice > 0) {
                   const balNum = parseFloat((tok.balance || '0').toString()) || 0;
+                  const cached = priceCache.getPriceInfo(tok.symbol, addr);
                   merged.set(k, {
                     ...tok,
                     priceUSD: fetchedPrice,
                     valueUSD: fetchedPrice * balNum,
+                    liquidityUSD: cached?.liquidityUSD || tok.liquidityUSD,
                     hasNoPriceData: false
                   });
                 }
@@ -668,8 +846,14 @@ export class WalletAPI {
           const parsedBalance = Number(balanceStr);
           const balanceNum = Number.isFinite(parsedBalance) && parsedBalance >= 0 ? parsedBalance : 0;
           const priceUSD = typeof t.priceUSD === 'number' && Number.isFinite(t.priceUSD) && t.priceUSD > 0 ? t.priceUSD : 0;
-          const valueUSD = priceUSD * balanceNum;
-          const verified = !!t.verified;
+          const liquidityUSD = typeof t.liquidityUSD === 'number' && Number.isFinite(t.liquidityUSD) && t.liquidityUSD > 0
+            ? t.liquidityUSD
+            : (priceCache.getPriceInfo(symbol, addressLower)?.liquidityUSD || 0);
+          const verified = !!t.verified || !!ETHEREUM_TOKEN_WHITELIST[addressLower];
+          const rawValue = priceUSD * balanceNum;
+          const quoteUnsupported = !verified && (!(liquidityUSD > 0) || (Number.isFinite(rawValue) && rawValue > liquidityUSD * 0.5));
+          const usablePrice = quoteUnsupported ? 0 : priceUSD;
+          const valueUSD = usablePrice * balanceNum;
           const chain = (t.chain || 'eth').toLowerCase();
 
           return {
@@ -678,10 +862,11 @@ export class WalletAPI {
             address: addressLower,
             decimals,
             balance: balanceStr,
-            priceUSD,
+            priceUSD: usablePrice,
             valueUSD,
             verified,
-            hasNoPriceData: priceUSD === 0,
+            liquidityUSD: liquidityUSD || undefined,
+            hasNoPriceData: usablePrice === 0,
             chain
           };
         }).filter((t: any) => t.symbol && (t.address || t.chain));
@@ -691,40 +876,46 @@ export class WalletAPI {
           !/^0x(0{40}|e{40})$/i.test(t.address)
         );
 
-        for (const tok of ethOnly) {
-          if (tok.priceUSD === 0 && tok.symbol) {
-            const isWhitelisted = !!ETHEREUM_TOKEN_WHITELIST[(tok.address || '').toLowerCase()];
-            if (!isWhitelisted) {
-              continue;
-            }
-            try {
-              const p = await this.getTokenPrice(tok.symbol, tok.address);
+        const leftoverWhitelist = ethOnly.filter((tok: any) => tok.priceUSD === 0 && tok.symbol && ETHEREUM_TOKEN_WHITELIST[(tok.address || '').toLowerCase()]);
+        if (leftoverWhitelist.length > 0) {
+          try {
+            const priceMap = await priceCache.fetchTokenPricesByAddress(leftoverWhitelist.map((tok: any) => tok.address));
+            for (const tok of leftoverWhitelist) {
+              const p = priceMap[(tok.address || '').toLowerCase()];
               if (typeof p === 'number' && p > 0) {
                 const balNum = parseFloat(tok.balance || '0') || 0;
                 tok.priceUSD = p;
                 tok.valueUSD = p * balNum;
                 tok.hasNoPriceData = false;
               }
-            } catch {}
-          }
+            }
+          } catch {}
         }
 
         const result = ethOnly.sort((a: any, b: any) => (b.valueUSD || 0) - (a.valueUSD || 0));
-        return result;
+        if (historyTimedOut && result.length === 0) {
+          throw new Error('Token history did not finish');
+        }
+        if (result.length > 0) onProgress?.(result);
+        return { tokens: result, complete: !historyTimedOut };
       })();
 
-      this.inflightPortfolioTokenReq.set(addrKey, task);
-      
+      const resultPromise = task.then((res) => {
+        if (res.complete) {
+          this.portfolioTokenCache.set(addrKey, { data: res.tokens, ts: Date.now() });
+        }
+        return res.tokens;
+      });
+      this.inflightPortfolioTokenReq.set(addrKey, resultPromise);
+
       try {
-        // ⚡ RELIABLE: Wait for full aggregation instead of racing against fallback
-        // The user prefers completeness over speed for the overview
-        const res = await task;
-        this.inflightPortfolioTokenReq.delete(addrKey);
-        this.portfolioTokenCache.set(addrKey, { data: res, ts: Date.now() });
-        return res;
+        // The caller can paint holdings as soon as balances arrive. The returned
+        // list is still the merged result after history and pricing finish.
+        return await resultPromise;
       } catch {
-        this.inflightPortfolioTokenReq.delete(addrKey);
         return await this.getAllTokens(address);
+      } finally {
+        this.inflightPortfolioTokenReq.delete(addrKey);
       }
     } catch {
       return await this.getAllTokens(address);
@@ -734,7 +925,7 @@ export class WalletAPI {
   static async getAllTokensZapper(address: string): Promise<any[]> {
     try {
       const origin = typeof window !== 'undefined' ? window.location.origin : WalletAPI.getBaseURL();
-      const res = await fetch(`${origin}/api/zapper-proxy?addr=${address}&network=ethereum`, { headers: { 'Accept': 'application/json' } });
+      const res = await fetch(`${origin}/api/zapper-proxy?addr=${address}&network=ethereum`, { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(12000) });
       if (!res.ok) return [];
       const json = await res.json();
 
@@ -794,6 +985,7 @@ export class WalletAPI {
       }
 
       const list = Array.from(unique.values());
+      this.rememberListingPrices(list);
       const needPricing = list.filter(t => (typeof t.priceUSD !== 'number' || t.priceUSD === 0) && t.address).map(t => t.address.toLowerCase())
       if (needPricing.length > 0) {
         const priceMap = await priceCache.fetchTokenPricesByAddress(needPricing)
@@ -818,7 +1010,7 @@ export class WalletAPI {
   static async getAllTokensCovalent(address: string): Promise<any[]> {
     try {
       const origin = typeof window !== 'undefined' ? window.location.origin : WalletAPI.getBaseURL();
-      const res = await fetch(`${origin}/api/covalent-proxy?chainid=1&addr=${address}`, { headers: { 'Accept': 'application/json' } });
+      const res = await fetch(`${origin}/api/covalent-proxy?chainid=1&addr=${address}`, { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(12000) });
       if (!res.ok) return [];
       const json = await res.json();
       const items: any[] = Array.isArray(json?.tokens) ? json.tokens : Array.isArray(json?.data?.items) ? json.data.items : [];
@@ -850,6 +1042,7 @@ export class WalletAPI {
       }
 
       const list = Array.from(unique.values());
+      this.rememberListingPrices(list);
       const needPricing = list.filter(t => (typeof t.priceUSD !== 'number' || t.priceUSD === 0) && t.address).map(t => t.address.toLowerCase())
       if (needPricing.length > 0) {
         const priceMap = await priceCache.fetchTokenPricesByAddress(needPricing)
@@ -921,39 +1114,28 @@ export class WalletAPI {
 
     const { batchBalanceOf } = await import('../eth/multicall');
     const balanceMap = await batchBalanceOf(address, commonTokens.map(t => ({ address: t.address, decimals: t.decimals })));
-    const tokenPromises = commonTokens.map(async (token) => {
-      const balStr = balanceMap[token.address.toLowerCase()] || '0'
-      if (parseFloat(balStr) > 0) {
-          // Fetch price for this token with better error handling
-          let priceUSD = 0;
-          try {
-            priceUSD = await this.getTokenPrice(token.symbol, token.address);
-          } catch (priceError) {
-            console.warn(`⚠️ FAST Price fetch failed for ${token.symbol}, using 0:`, priceError instanceof Error ? priceError.message : 'Unknown error');
-            priceUSD = 0;
-          }
-
-          const valueUSD = priceUSD * parseFloat(balStr);
-
-          console.log(`💰 FAST-${token.symbol} balance: ${balStr}, price: $${priceUSD.toFixed(4)}, value: $${valueUSD.toFixed(2)}`);
-
-          return {
-            symbol: token.symbol,
-            address: token.address,
-            name: token.symbol,
-            balance: balStr,
-            priceUSD: priceUSD,
-            valueUSD: valueUSD,
-            hasNoPriceData: priceUSD === 0,
-            verified: true,
-            decimals: token.decimals,
-            dataSource: 'multicall_fast'
-          }
-      }
-      return null
+    const held = commonTokens.filter(token => parseFloat(balanceMap[token.address.toLowerCase()] || '0') > 0);
+    let priceByAddr: Record<string, number> = {};
+    try {
+      priceByAddr = await priceCache.fetchTokenPricesByAddress(held.map(token => token.address));
+    } catch {}
+    const tokens = held.map(token => {
+      const balStr = balanceMap[token.address.toLowerCase()] || '0';
+      const priceUSD = priceByAddr[token.address.toLowerCase()] || 0;
+      const valueUSD = priceUSD * parseFloat(balStr);
+      return {
+        symbol: token.symbol,
+        address: token.address,
+        name: token.symbol,
+        balance: balStr,
+        priceUSD: priceUSD,
+        valueUSD: valueUSD,
+        hasNoPriceData: priceUSD === 0,
+        verified: true,
+        decimals: token.decimals,
+        dataSource: 'multicall_fast'
+      };
     });
-
-    const tokens = (await Promise.all(tokenPromises)).filter(Boolean) as any[]
 
       console.log(`⚡ ULTRA-FAST: Found ${tokens.length} common tokens`);
       console.log(`📋 FAST-TOKEN DEBUG: Fallback tokens:`, tokens.map(t => ({
@@ -1025,16 +1207,14 @@ export class WalletAPI {
         return cached;
       }
 
-      // ⚡ REAL ETH PRICE: Fetch actual price from CoinGecko
-      const ethPrice = await this.fetchETHPrice().catch(() => 0);
-      console.log('⚡ FAST TX: Using real ETH price:', ethPrice);
-
-
-      // ⚡ ULTRA-FAST: Fetch specified number of transactions
+      // Fetch the ETH quote alongside history instead of blocking the first request.
+      const ethPricePromise = this.fetchETHPrice().catch(() => 0);
       const [normalTxResponse, tokenTxResponse] = await Promise.allSettled([
         this.fetchHistoryResponse('txlist', address, providerLimit),
         this.fetchHistoryResponse('tokentx', address, providerLimit),
       ]);
+      const ethPrice = await ethPricePromise;
+      console.log('⚡ FAST TX: Using real ETH price:', ethPrice);
 
       const allTransactions: any[] = [];
       let successfulSources = 0;
@@ -1092,21 +1272,17 @@ export class WalletAPI {
               }
             });
 
-            // Fetch prices for all unique tokens in parallel (but cached)
-            const pricePromises = Array.from(uniqueTokens.entries()).map(async ([key, token]) => {
-              const price = await this.getTokenPrice(token.symbol, token.address);
-              return [key, price] as [string, number];
-            });
-
-            const resolvedPrices = await Promise.allSettled(pricePromises);
+            const pricedAddresses = Array.from(uniqueTokens.values()).map(token => token.address).filter(Boolean);
+            let batchPrices: Record<string, number> = {};
+            try {
+              if (pricedAddresses.length > 0) batchPrices = await priceCache.fetchTokenPricesByAddress(pricedAddresses);
+            } catch {}
             const priceMap = new Map<string, number>();
-
-            resolvedPrices.forEach((result) => {
-              if (result.status === 'fulfilled') {
-                const [key, price] = result.value;
-                priceMap.set(key, price);
-              }
-            });
+            for (const [key, token] of uniqueTokens.entries()) {
+              const batched = token.address ? batchPrices[token.address.toLowerCase()] : 0;
+              const price = typeof batched === 'number' && batched > 0 ? batched : 0;
+              priceMap.set(key, price);
+            }
 
             // Process transactions with fetched prices (async-safe)
             const processedTxs = await Promise.all(tokenTransactions.map(async (tx: any) => {
@@ -1115,7 +1291,7 @@ export class WalletAPI {
               const value = parseFloat(tx.value || '0') / Math.pow(10, decimals);
 
               const tokenKey = tx.contractAddress?.toLowerCase() || tx.tokenSymbol?.toLowerCase();
-              const tokenPrice = priceMap.get(tokenKey) ?? await this.getTokenPrice(tx.tokenSymbol, tx.contractAddress);
+              const tokenPrice = priceMap.get(tokenKey) ?? 0;
               const valueUSD = observedValueUSD(value, tokenPrice);
 
               return {

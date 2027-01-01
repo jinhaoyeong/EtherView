@@ -104,13 +104,9 @@ class CoinMarketCapProvider {
       this.lastRequestReset = now;
     }
 
-    // Wait if we're approaching the limit
+    // Do not stall a portfolio load for up to a minute; let the proxy fall through.
     if (this.requestCount >= this.MAX_REQUESTS_PER_MINUTE - 2) {
-      const waitTime = 60000 - (now - this.lastRequestReset);
-      if (waitTime > 0) {
-        console.log(`⏳ CMC Rate limit reached, waiting ${Math.ceil(waitTime / 1000)}s`);
-        await new Promise(resolve => setTimeout(resolve, waitTime));
-      }
+      throw new Error('CMC rate limit exceeded');
     }
   }
 
@@ -183,7 +179,7 @@ class CoinMarketCapProvider {
    */
   async getWhitelistQuotes(symbols: string[]): Promise<Map<string, NormalizedCMCQuote>> {
     if (!this.API_KEY) {
-      throw new Error('CMC_API_KEY not configured');
+      return new Map();
     }
 
     if (symbols.length === 0) {
@@ -214,7 +210,8 @@ class CoinMarketCapProvider {
             'X-CMC_PRO_API_KEY': this.API_KEY,
             'Accept': 'application/json',
             'User-Agent': 'EtherView/1.0'
-          }
+          },
+          signal: AbortSignal.timeout(8000)
         }
       );
 

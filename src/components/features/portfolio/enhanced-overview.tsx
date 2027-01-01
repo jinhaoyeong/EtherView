@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import Link from "next/link";
 import { formatEther } from "ethers";
@@ -68,7 +68,7 @@ const nativeAddress = "0x0000000000000000000000000000000000000000";
 function bounded<T>(
   promise: Promise<T>,
   signal: AbortSignal,
-  milliseconds = 35_000,
+  milliseconds = 180_000,
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     let finished = false;
@@ -97,42 +97,94 @@ function bounded<T>(
   });
 }
 
-async function loadPortfolio(
-  address: string,
-  signal: AbortSignal,
-): Promise<Portfolio> {
-  const tokensRequest = bounded(
-    WalletAPI.getPortfolioTokens(address, true),
-    signal,
-  );
-  const nativeRequest = bounded(
-    WalletAPI.fetchETHBalance(address, signal).then((balanceWei) => {
-      const value = Number(formatEther(BigInt(balanceWei)));
-      if (!Number.isFinite(value) || value < 0)
-        throw new Error("Invalid native balance");
-      return value;
-    }),
-    signal,
-  );
-  const [tokensResult, nativeResult, priceResult] = await Promise.allSettled([
-    tokensRequest,
-    nativeRequest,
-    bounded(WalletAPI.fetchETHPrice(), signal),
-  ]);
-  if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-  const nativeBalance =
-    nativeResult.status === "fulfilled" ? nativeResult.value : null;
-  const nativePrice =
-    priceResult.status === "fulfilled" &&
-    Number.isFinite(priceResult.value) &&
-    priceResult.value > 0
-      ? priceResult.value
-      : null;
+function portfolioCacheKey(address: string) {
+  return `etherview:portfolio:${address.toLowerCase()}`;
+}
+
+function readCachedPortfolio(address: string): Portfolio | null {
+  if (typeof sessionStorage === "undefined") return null;
+  try {
+    const raw = sessionStorage.getItem(portfolioCacheKey(address));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { ts?: number; portfolio?: Portfolio };
+    if (!parsed?.portfolio || !Array.isArray(parsed.portfolio.tokens)) return null;
+    if (!parsed.ts || Date.now() - parsed.ts > 120_000) return null;
+    if (parsed.portfolio.tokens.length === 0) return null;
+    return parsed.portfolio;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedPortfolio(address: string, portfolio: Portfolio) {
+  if (typeof sessionStorage === "undefined") return;
+  const tokenCount = portfolio.tokens.filter(
+    (token) => token.address !== nativeAddress,
+  ).length;
+  const previous = readCachedPortfolio(address);
+  const previousTokens =
+    previous?.tokens.filter((token) => token.address !== nativeAddress).length ??
+    0;
+  if (tokenCount === 0 && previousTokens > 0) return;
+  try {
+    sessionStorage.setItem(
+      portfolioCacheKey(address),
+      JSON.stringify({ ts: Date.now(), portfolio }),
+    );
+  } catch {}
+}
+
+function quoteStoreKey(address: string) {
+  return `etherview:quotes:${address.toLowerCase()}`;
+}
+
+function readStoredQuotes(address: string): Portfolio | null {
+  if (typeof localStorage === "undefined") return null;
+  try {
+    const raw = localStorage.getItem(quoteStoreKey(address));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { ts?: number; tokens?: Token[] };
+    if (!parsed?.ts || Date.now() - parsed.ts > 30 * 60 * 1000 || !Array.isArray(parsed.tokens)) return null;
+    return { tokens: parsed.tokens } as Portfolio;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredQuotes(address: string, portfolio: Portfolio) {
+  if (typeof localStorage === "undefined") return;
+  const tokens = portfolio.tokens.filter((token) => !token.hasNoPriceData && token.priceUSD > 0);
+  if (tokens.length === 0) return;
+  try {
+    localStorage.setItem(quoteStoreKey(address), JSON.stringify({ ts: Date.now(), tokens }));
+  } catch {}
+}
+
+function keepPreviousQuotes(previous: Portfolio | null, next: Portfolio): Portfolio {
+  if (!previous) return next;
+  const prior = new Map(previous.tokens.map((token) => [token.address, token]));
+  const tokens = next.tokens.map((token) => {
+    if (!token.hasNoPriceData && token.priceUSD > 0) return token;
+    const earlier = prior.get(token.address);
+    if (!earlier || earlier.hasNoPriceData || !(earlier.priceUSD > 0)) return token;
+    const balance = Number(token.balance);
+    if (!Number.isFinite(balance) || balance <= 0) return token;
+    return {
+      ...token,
+      priceUSD: earlier.priceUSD,
+      valueUSD: balance * earlier.priceUSD,
+      hasNoPriceData: false,
+    };
+  });
+  return { ...next, tokens: tokens.sort((a, b) => b.valueUSD - a.valueUSD) };
+}
+
+function assemblePortfolio(
+  raw: unknown[],
+  nativeBalance: number | null,
+  nativePrice: number | null,
+): Portfolio {
   const map = new Map<string, Token>();
-  const raw: unknown[] =
-    tokensResult.status === "fulfilled" && Array.isArray(tokensResult.value)
-      ? tokensResult.value
-      : [];
   for (const item of raw) {
     if (!item || typeof item !== "object") continue;
     const token = item as Record<string, unknown>;
@@ -147,8 +199,16 @@ async function loadPortfolio(
     const balance = Number(token.balance);
     const price = Number(token.priceUSD);
     if (!Number.isFinite(balance) || balance <= 0) continue;
+    const liquidity = Number(token.liquidityUSD);
+    const quoteUnsupported =
+      !isWhitelisted(contract) &&
+      (!(Number.isFinite(liquidity) && liquidity > 0) ||
+        (Number.isFinite(balance * price) && balance * price > liquidity * 0.5));
     const hasPrice =
-      Number.isFinite(price) && price > 0 && Number.isFinite(balance * price);
+      Number.isFinite(price) &&
+      price > 0 &&
+      Number.isFinite(balance * price) &&
+      !quoteUnsupported;
     const normalized: Token = {
       address: contract,
       symbol:
@@ -192,6 +252,74 @@ async function loadPortfolio(
     nativePrice,
     partial: nativeBalance === null || nativePrice === null || raw.length === 0,
   };
+}
+
+async function loadPortfolio(
+  address: string,
+  signal: AbortSignal,
+  forceRefresh = false,
+  onProgress?: (portfolio: Portfolio) => void,
+): Promise<Portfolio> {
+  let nativeBalance: number | null = null;
+  let nativePrice: number | null = null;
+  let raw: unknown[] = [];
+  const publish = () => {
+    if (!onProgress) return;
+    if (raw.length === 0) return;
+    try {
+      onProgress(assemblePortfolio(raw, nativeBalance, nativePrice));
+    } catch {}
+  };
+  const tokensRequest = bounded(
+    WalletAPI.getPortfolioTokens(address, forceRefresh, (tokens) => {
+      if (Array.isArray(tokens) && tokens.length > 0) {
+        raw = tokens;
+        publish();
+      }
+    }),
+    signal,
+  );
+  const nativeRequest = bounded(
+    WalletAPI.fetchETHBalance(address, signal).then((balanceWei) => {
+      const value = Number(formatEther(BigInt(balanceWei)));
+      if (!Number.isFinite(value) || value < 0)
+        throw new Error("Invalid native balance");
+      nativeBalance = value;
+      publish();
+      return value;
+    }),
+    signal,
+  );
+  const priceRequest = bounded(WalletAPI.fetchETHPrice(), signal).then(
+    (price) => {
+      if (Number.isFinite(price) && price > 0) {
+        nativePrice = price;
+        publish();
+      }
+      return price;
+    },
+  );
+  const [tokensResult, nativeResult, priceResult] = await Promise.allSettled([
+    tokensRequest,
+    nativeRequest,
+    priceRequest,
+  ]);
+  if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+  if (tokensResult.status !== "fulfilled") {
+    throw tokensResult.reason instanceof Error
+      ? tokensResult.reason
+      : new Error("Token balances could not be retrieved");
+  }
+  nativeBalance =
+    nativeResult.status === "fulfilled" ? nativeResult.value : nativeBalance;
+  nativePrice =
+    priceResult.status === "fulfilled" &&
+    Number.isFinite(priceResult.value) &&
+    priceResult.value > 0
+      ? priceResult.value
+      : nativePrice;
+  raw = Array.isArray(tokensResult.value) ? tokensResult.value : raw;
+  return assemblePortfolio(raw, nativeBalance, nativePrice);
 }
 
 function TokenIcon({ token }: { token: Token; color?: string }) {
@@ -253,9 +381,41 @@ export function EnhancedOverview({ walletAddress }: { walletAddress: string }) {
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("all");
   const [selected, setSelected] = useState<Token | null>(null);
+  const forceRefresh = useRef(false);
+  const lastPortfolio = useRef<Portfolio | null>(null);
+  const [preview, setPreview] = useState<Portfolio | null>(null);
   const query = useQuery({
     queryKey: ["portfolio", walletAddress.toLowerCase()],
-    queryFn: ({ signal }) => loadPortfolio(walletAddress, signal),
+    queryFn: async ({ signal }) => {
+      const refresh = forceRefresh.current;
+      forceRefresh.current = false;
+      const previous = lastPortfolio.current ?? readCachedPortfolio(walletAddress);
+      const next = await loadPortfolio(walletAddress, signal, refresh, (partial) => {
+        const partialTokens = partial.tokens.filter(
+          (token) => token.address !== nativeAddress,
+        ).length;
+        const previousTokens =
+          previous?.tokens.filter((token) => token.address !== nativeAddress)
+            .length ?? 0;
+        if (refresh && previousTokens > 0 && partialTokens === 0) return;
+        setPreview(partial);
+      });
+      const tokenCount = next.tokens.filter(
+        (token) => token.address !== nativeAddress,
+      ).length;
+      const previousTokens =
+        previous?.tokens.filter((token) => token.address !== nativeAddress)
+          .length ?? 0;
+      if (refresh && previousTokens > 0 && tokenCount === 0) {
+        throw new Error("Refresh returned no token holdings");
+      }
+      const stable = keepPreviousQuotes(previous ?? readStoredQuotes(walletAddress), next);
+      writeStoredQuotes(walletAddress, stable);
+      lastPortfolio.current = stable;
+      writeCachedPortfolio(walletAddress, stable);
+      setPreview(stable);
+      return stable;
+    },
     staleTime: 120_000,
     retry: false,
     refetchInterval: settings?.data.autoRefresh
@@ -271,8 +431,12 @@ export function EnhancedOverview({ walletAddress }: { walletAddress: string }) {
     setSelected(null);
     setSearch("");
     setFilter("all");
+    const cached = readCachedPortfolio(walletAddress);
+    setPreview(cached);
+    if (cached) lastPortfolio.current = cached;
   }, [walletAddress]);
-  const tokens = useMemo(() => query.data?.tokens ?? [], [query.data?.tokens]);
+  const portfolio = query.data ?? preview;
+  const tokens = useMemo(() => portfolio?.tokens ?? [], [portfolio?.tokens]);
   const priced = tokens.filter(
     (token) => !token.hasNoPriceData && token.valueUSD > 0,
   );
@@ -309,7 +473,7 @@ export function EnhancedOverview({ walletAddress }: { walletAddress: string }) {
     });
   const hasTotal =
     priced.length > 0 ||
-    (query.data?.nativeBalance === 0 && query.data.nativePrice !== null);
+    (portfolio?.nativeBalance === 0 && portfolio.nativePrice !== null);
   const coverage = tokens.length
     ? Math.round(((tokens.length - unpriced) / tokens.length) * 100)
     : 0;
@@ -337,7 +501,7 @@ export function EnhancedOverview({ walletAddress }: { walletAddress: string }) {
         </div>
         <div className="evp-header-actions">
           {updatedAt && <span className="evp-updated">Updated {updatedAt}</span>}
-          <button className="secondary-button evp-refresh" onClick={() => query.refetch()} disabled={query.isFetching}>
+          <button className="secondary-button evp-refresh" onClick={() => { forceRefresh.current = true; void query.refetch(); }} disabled={query.isFetching}>
             <RefreshCw size={14} className={query.isFetching ? "animate-spin" : ""} />
             {query.isFetching ? "Updating" : "Refresh balances"}
           </button>
@@ -351,20 +515,20 @@ export function EnhancedOverview({ walletAddress }: { walletAddress: string }) {
           <CircleHelp size={18} className="shrink-0 text-destructive" />
           <div className="flex-1">
             <p className="text-sm font-medium">
-              {query.data
+              {portfolio
                 ? "The refresh could not be completed"
                 : "Wallet data unavailable"}
             </p>
             <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
               {query.error.message}
-              {query.data
+              {portfolio
                 ? " The last successful snapshot is shown below."
                 : ""}
             </p>
           </div>
           <button
             className="inline-flex items-center gap-2 text-xs font-medium text-primary"
-            onClick={() => query.refetch()}
+            onClick={() => { forceRefresh.current = true; void query.refetch(); }}
           >
             Try again
             <ArrowRight size={14} />
@@ -372,7 +536,7 @@ export function EnhancedOverview({ walletAddress }: { walletAddress: string }) {
         </div>
       )}
 
-      {query.isPending ? (
+      {query.isPending && !portfolio ? (
         <section
           className="evp-loading"
           role="status"
@@ -383,8 +547,8 @@ export function EnhancedOverview({ walletAddress }: { walletAddress: string }) {
             <div>
               <h2 className="text-sm font-medium">Loading wallet balances</h2>
               <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                Fetching available assets and market prices. Slow providers are
-                limited to 35 seconds.
+                Fetching available assets and market prices. The first holdings
+                appear before the remaining history finishes.
               </p>
             </div>
           </div>
@@ -405,7 +569,7 @@ export function EnhancedOverview({ walletAddress }: { walletAddress: string }) {
           </div>
         </section>
       ) : (
-        query.data && (
+        portfolio && (
           <>
             <section className="evp-summary" aria-label="Portfolio summary">
               <div className="evp-balance-card">
@@ -432,8 +596,8 @@ export function EnhancedOverview({ walletAddress }: { walletAddress: string }) {
                   </Link>
                 </div>
                 <dl className="evp-balance-details">
-                  <div><dt>Native balance</dt><dd className="balance-amount">{query.data.nativeBalance === null ? "Unavailable" : `${number(query.data.nativeBalance)} ETH`}</dd></div>
-                  <div><dt>ETH spot price</dt><dd className="usd-value">{query.data.nativePrice === null ? "Unavailable" : usd(query.data.nativePrice)}</dd></div>
+                  <div><dt>Native balance</dt><dd className="balance-amount">{portfolio.nativeBalance === null ? "Unavailable" : `${number(portfolio.nativeBalance)} ETH`}</dd></div>
+                  <div><dt>ETH spot price</dt><dd className="usd-value">{portfolio.nativePrice === null ? "Unavailable" : usd(portfolio.nativePrice)}</dd></div>
                   <div><dt>Network</dt><dd>Ethereum <span className="evp-network-symbol">↗</span></dd></div>
                 </dl>
               </div>
@@ -459,10 +623,10 @@ export function EnhancedOverview({ walletAddress }: { walletAddress: string }) {
                 <div className="evp-coverage-track" aria-hidden="true"><span style={{ width: `${coverage}%` }} /></div>
               </div>
             </section>
-            {query.data.partial && (
+            {(portfolio.partial || query.isFetching) && (
               <div className="evp-coverage-note" role="note">
                 <CircleHelp size={14} />
-                <p>Some providers returned limited data. Unpriced assets are excluded from the total; discovered holdings may be incomplete.</p>
+                <p>{query.isFetching ? "Still loading the remaining holdings and quotes. The list above is what has been found so far." : "Some providers returned limited data. Unpriced assets are excluded from the total; discovered holdings may be incomplete."}</p>
               </div>
             )}
             <div className="evp-detail-grid">

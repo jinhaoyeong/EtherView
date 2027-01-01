@@ -110,7 +110,7 @@ async function rpcEthCall(to: string, data: string): Promise<string | null> {
   try {
     const response = await fetch('https://cloudflare-eth.com', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': 'EtherView/1.0' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_call', params: [{ to, data }, 'latest'] }),
       signal: AbortSignal.timeout(8000),
       cache: 'no-store',

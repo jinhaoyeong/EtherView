@@ -195,7 +195,7 @@ let rpcSnapshot: { address: string; action: string; records: ExplorerHistoryReco
 async function rpcCall(method: string, params: unknown[]): Promise<unknown> {
   const response = await fetch(RPC_URL, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': 'EtherView/1.0' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
     signal: AbortSignal.timeout(8000),
     cache: 'no-store',

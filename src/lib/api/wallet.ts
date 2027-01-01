@@ -541,7 +541,7 @@ export class WalletAPI {
     const held: any[] = [];
     const readPage = async (pageNumber: number, pageSize: number) => {
       const url = `${origin}/api/etherscan-proxy?chainid=1&module=account&action=addresstokenbalance&address=${address}&page=${pageNumber}&offset=${pageSize}`;
-      for (let attempt = 0; attempt < 3; attempt++) {
+      for (let attempt = 0; attempt < 5; attempt++) {
         try {
           const res = await fetch(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(15000) });
           if (res.ok) {
@@ -729,7 +729,7 @@ export class WalletAPI {
           }
         };
 
-        const balanceResult = await withTimeout(balanceListP, 20000);
+        const balanceResult = await withTimeout(balanceListP, 35000);
         const balanceTokens = Array.isArray(balanceResult) ? balanceResult : partialBalances;
         const initialResults = balanceTokens.length > 0
           ? await Promise.allSettled([

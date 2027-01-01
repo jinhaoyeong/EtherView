@@ -8,6 +8,34 @@ const CACHE_MS = 30_000;
 const inflight = new Map<string, Promise<unknown>>();
 const ACCOUNT_ACTIONS = new Set(['balance', 'tokenbalance', 'txlist', 'tokentx', 'addresstokenbalance']);
 
+async function fetchEthplorerTokenBalances(address: string) {
+  const response = await fetch(`https://api.ethplorer.io/getAddressInfo/${address}?apiKey=freekey`, {
+    headers: { Accept: 'application/json', 'User-Agent': 'EtherView/1.0' },
+    signal: AbortSignal.timeout(8_000),
+    cache: 'no-store',
+  });
+  if (!response.ok) throw new Error('Token balance provider unavailable');
+  const body = await response.json() as { tokens?: unknown };
+  if (!Array.isArray(body.tokens)) throw new Error('Token balance provider unavailable');
+  const result = body.tokens.flatMap(item => {
+    if (!item || typeof item !== 'object') return [];
+    const row = item as Record<string, unknown>;
+    const info = row.tokenInfo && typeof row.tokenInfo === 'object' ? row.tokenInfo as Record<string, unknown> : {};
+    const token = typeof info.address === 'string' ? info.address.toLowerCase() : '';
+    const quantity = typeof row.balance === 'string' ? row.balance : typeof row.balance === 'number' && Number.isFinite(row.balance) ? String(Math.trunc(row.balance)) : '';
+    const divisor = Number(info.decimals);
+    if (!isEthereumAddress(token) || !/^\d+$/.test(quantity) || !Number.isInteger(divisor) || divisor < 0 || divisor > 36) return [];
+    return [{
+      TokenAddress: token,
+      TokenName: typeof info.name === 'string' ? info.name : 'Unknown token',
+      TokenSymbol: typeof info.symbol === 'string' ? info.symbol : 'TOKEN',
+      TokenQuantity: quantity,
+      TokenDivisor: String(divisor),
+    }];
+  });
+  return { status: '1', message: 'OK', result, source: 'ethplorer' };
+}
+
 async function fetchRoutescanTokenBalances(params: URLSearchParams) {
   const address = params.get('address');
   if (!address || !isEthereumAddress(address)) throw new Error('Invalid token balance query');
@@ -17,15 +45,30 @@ async function fetchRoutescanTokenBalances(params: URLSearchParams) {
   url.searchParams.set('address', address.toLowerCase());
   url.searchParams.set('page', params.get('page') || '1');
   url.searchParams.set('offset', params.get('offset') || '100');
-  const response = await fetch(url, {
-    headers: { Accept: 'application/json', 'User-Agent': 'EtherView/1.0' },
-    signal: AbortSignal.timeout(12_000),
-    cache: 'no-store',
-  });
-  if (!response.ok) throw new Error('Token balance provider unavailable');
-  const body = await response.json() as { status?: unknown; result?: unknown };
-  if (body.status !== '1' || !Array.isArray(body.result)) throw new Error('Token balance provider unavailable');
-  const result = body.result.flatMap(item => {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await fetch(url, {
+        headers: { Accept: 'application/json', 'User-Agent': 'EtherView/1.0' },
+        signal: AbortSignal.timeout(12_000),
+        cache: 'no-store',
+      });
+      if (!response.ok) throw new Error('Token balance provider unavailable');
+      const body = await response.json() as { status?: unknown; result?: unknown };
+      if (body.status !== '1' || !Array.isArray(body.result)) throw new Error('Token balance provider unavailable');
+      return normalizeTokenBalanceRows(body.result);
+    } catch (error) {
+      lastError = error;
+      if (attempt === 0) await new Promise(resolve => setTimeout(resolve, 400));
+    }
+  }
+  // Routescan can reject the Worker while Ethplorer still lists the current balances. Prices are not copied.
+  if ((params.get('page') || '1') === '1') return fetchEthplorerTokenBalances(address.toLowerCase());
+  throw lastError instanceof Error ? lastError : new Error('Token balance provider unavailable');
+}
+
+function normalizeTokenBalanceRows(rows: unknown[]) {
+  const result = rows.flatMap(item => {
     if (!item || typeof item !== 'object') return [];
     const row = item as Record<string, unknown>;
     const token = typeof row.TokenAddress === 'string' ? row.TokenAddress.toLowerCase() : '';

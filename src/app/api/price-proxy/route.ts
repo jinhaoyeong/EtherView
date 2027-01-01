@@ -377,7 +377,7 @@ export async function GET(req: NextRequest) {
         const cached = tokenCache.get(key)
         if (cached) {
           const ttl = cached.source === 'cmc' ? 10 * 60 * 1000 : 5 * 60 * 1000
-          const cachedLiquidity = typeof cached.liquidityUsd === 'number' && cached.liquidityUsd > 0
+          const cachedLiquidity = typeof cached.liquidityUsd === 'number' && cached.liquidityUsd >= 5_000
           if (now - cached.ts < ttl && cached.usd > 0 && (cachedLiquidity || WHITELIST_MAINNET[key])) {
             result[key] = { usd: cached.usd, source: cached.source, confidence: cached.confidence, liquidityUsd: cached.liquidityUsd }
             continue

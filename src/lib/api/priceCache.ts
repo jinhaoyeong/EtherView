@@ -420,7 +420,7 @@ export class PriceCache {
     }
 
     const start = Date.now();
-    const BUDGET_MS = 50000;
+    const BUDGET_MS = 25000;
     for (const chunk of chunks) {
       for (let attempt = 0; attempt < 2; attempt++) {
         let failed = false;

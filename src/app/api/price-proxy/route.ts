@@ -1,3 +1,4 @@
+import { Interface } from 'ethers'
 import { isEthereumAddress } from '@/lib/api/request-validation'
 import { NextRequest, NextResponse } from 'next/server'
 export const runtime = 'nodejs'
@@ -170,30 +171,57 @@ async function fillUniswapQuotes(addresses: string[], ethUsd: number, deadline: 
   return quotes
 }
 
+const MULTICALL2 = '0x5ba1e12693dc8f9c48aad8770482f4739beed696'
+const multicallInterface = new Interface([
+  'function tryAggregate(bool requireSuccess, tuple(address target, bytes callData)[] calls) returns (tuple(bool success, bytes returnData)[] returnData)',
+])
+
+async function rpcMulticall(calls: Array<{ target: string; callData: string }>): Promise<Array<string | null>> {
+  if (calls.length === 0) return []
+  const data = multicallInterface.encodeFunctionData('tryAggregate', [false, calls])
+  const raw = await rpcEthCall(MULTICALL2, data)
+  if (!raw) return calls.map(() => null)
+  try {
+    const decoded = multicallInterface.decodeFunctionResult('tryAggregate', raw)[0] as Array<{ success: boolean; returnData: string }>
+    return calls.map((_, index) => decoded[index]?.success ? decoded[index].returnData : null)
+  } catch {
+    return calls.map(() => null)
+  }
+}
+
 async function fillUniswapLiquidity(addresses: string[], ethUsd: number): Promise<Record<string, number>> {
   const liquidity: Record<string, number> = {}
-  if (!(ethUsd > 0)) return liquidity
+  if (!(ethUsd > 0) || addresses.length === 0) return liquidity
   const factory = '0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f'
   const weth = 'c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2'
-  let index = 0
-  const workers = Array.from({ length: Math.min(3, addresses.length) }, async () => {
-    while (index < addresses.length) {
-      const address = addresses[index++]
-      const token = address.toLowerCase().slice(2).padStart(64, '0')
-      const pairWord = await rpcEthCall(factory, `0xe6a43905${token}${weth.padStart(64, '0')}`)
-      const pair = pairWord ? `0x${pairWord.slice(-40)}` : ''
-      if (!/^0x[0-9a-f]{40}$/.test(pair) || pair === '0x0000000000000000000000000000000000000000') continue
-      const reserves = await rpcEthCall(pair, '0x0902f1ac')
-      const token0 = await rpcEthCall(pair, '0x0dfe1681')
-      if (!reserves || !token0 || reserves.length < 130) continue
-      const reserve0 = Number(BigInt(`0x${reserves.slice(2, 66)}`))
-      const reserve1 = Number(BigInt(`0x${reserves.slice(66, 130)}`))
-      const wethReserve = token0.slice(-40) === weth ? reserve0 : reserve1
-      const liquidityUsd = 2 * (wethReserve / 1e18) * ethUsd
-      if (Number.isFinite(liquidityUsd) && liquidityUsd > 0) liquidity[address.toLowerCase()] = liquidityUsd
+  const pairCalls = addresses.map(address => ({
+    target: factory,
+    callData: `0xe6a43905${address.toLowerCase().slice(2).padStart(64, '0')}${weth.padStart(64, '0')}`,
+  }))
+  const pairWords = await rpcMulticall(pairCalls)
+  const found: Array<{ address: string; pair: string }> = []
+  pairWords.forEach((word, index) => {
+    const pair = word ? `0x${word.slice(-40)}` : ''
+    if (/^0x[0-9a-f]{40}$/.test(pair) && pair !== '0x0000000000000000000000000000000000000000') {
+      found.push({ address: addresses[index].toLowerCase(), pair })
     }
   })
-  await Promise.all(workers)
+  if (found.length === 0) return liquidity
+  const detailCalls = found.flatMap(item => ([
+    { target: item.pair, callData: '0x0902f1ac' },
+    { target: item.pair, callData: '0x0dfe1681' },
+  ]))
+  const details = await rpcMulticall(detailCalls)
+  found.forEach((item, index) => {
+    const reserves = details[index * 2]
+    const token0 = details[index * 2 + 1]
+    if (!reserves || !token0 || reserves.length < 130) return
+    const reserve0 = Number(BigInt(`0x${reserves.slice(2, 66)}`))
+    const reserve1 = Number(BigInt(`0x${reserves.slice(66, 130)}`))
+    const wethReserve = token0.slice(-40) === weth ? reserve0 : reserve1
+    const liquidityUsd = 2 * (wethReserve / 1e18) * ethUsd
+    if (Number.isFinite(liquidityUsd) && liquidityUsd > 0) liquidity[item.address] = liquidityUsd
+  })
   return liquidity
 }
 
@@ -356,7 +384,7 @@ export async function GET(req: NextRequest) {
     }
     if (type === 'token') {
       const budgetStart = Date.now()
-      const BUDGET_MS = 28000
+      const BUDGET_MS = 18000
       const addressesParam = url.searchParams.get('addresses') || ''
       const addresses = Array.from(new Set(addressesParam.split(',').map(s => s.trim().toLowerCase()).filter(Boolean)))
       if (addresses.length > 100 || addresses.some(a => !isEthereumAddress(a))) return NextResponse.json({ error: 'Invalid Ethereum addresses or more than 100 addresses' }, { status: 400 })

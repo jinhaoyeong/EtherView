@@ -939,7 +939,8 @@ test('Dexscreener batch pricing uses the tokens endpoint and keeps Ethereum base
 test('Portfolio discovery waits for token history instead of painting a partial Ethplorer list', () => {
   const source = fs.readFileSync(path.join(root, 'src/lib/api/wallet.ts'), 'utf8');
   assert.match(source, /AbortSignal\.timeout\(45000\)/);
-  assert.match(source, /withTimeout\(fastP, 160000\)/);
+  assert.match(source, /withTimeout\(fastP, 12000\)/);
+  assert.match(source, /balanceOrder\.get\(addr\) \?\? 100000\) < 240/);
   assert.match(source, /const maxPages = 12/);
   assert.match(source, /const offset = 100/);
   assert.match(source, /const batchSize = 3/);

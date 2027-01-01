@@ -134,6 +134,24 @@ function writeCachedPortfolio(address: string, portfolio: Portfolio) {
   } catch {}
 }
 
+function keepPreviousQuotes(previous: Portfolio, next: Portfolio): Portfolio {
+  const prior = new Map(previous.tokens.map((token) => [token.address, token]));
+  const tokens = next.tokens.map((token) => {
+    if (!token.hasNoPriceData && token.priceUSD > 0) return token;
+    const earlier = prior.get(token.address);
+    if (!earlier || earlier.hasNoPriceData || !(earlier.priceUSD > 0)) return token;
+    const balance = Number(token.balance);
+    if (!Number.isFinite(balance) || balance <= 0) return token;
+    return {
+      ...token,
+      priceUSD: earlier.priceUSD,
+      valueUSD: balance * earlier.priceUSD,
+      hasNoPriceData: false,
+    };
+  });
+  return { ...next, tokens: tokens.sort((a, b) => b.valueUSD - a.valueUSD) };
+}
+
 function assemblePortfolio(
   raw: unknown[],
   nativeBalance: number | null,
@@ -364,10 +382,11 @@ export function EnhancedOverview({ walletAddress }: { walletAddress: string }) {
       if (refresh && previousTokens > 0 && tokenCount === 0) {
         throw new Error("Refresh returned no token holdings");
       }
-      lastPortfolio.current = next;
-      writeCachedPortfolio(walletAddress, next);
-      setPreview(next);
-      return next;
+      const stable = previous ? keepPreviousQuotes(previous, next) : next;
+      lastPortfolio.current = stable;
+      writeCachedPortfolio(walletAddress, stable);
+      setPreview(stable);
+      return stable;
     },
     staleTime: 120_000,
     retry: false,

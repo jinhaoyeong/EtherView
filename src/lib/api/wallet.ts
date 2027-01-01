@@ -539,33 +539,23 @@ export class WalletAPI {
     const discovered: Array<{ address: string; symbol: string; name: string; decimals: number }> = [];
     const seen = new Set<string>();
     const held: any[] = [];
-    // Prefer 1000-row pages. If the Worker rejects a later page, retry once and then continue in pages of 100.
-    let offset = 1000;
-    for (let page = 1; page <= 80; page++) {
-      const readPage = async (pageNumber: number, pageSize: number) => {
-        const url = `${origin}/api/etherscan-proxy?chainid=1&module=account&action=addresstokenbalance&address=${address}&page=${pageNumber}&offset=${pageSize}`;
-        const res = await fetch(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(15000) });
-        if (!res.ok) return null;
-        const body = await res.json();
-        if (body?.status !== '1' || !Array.isArray(body.result)) return null;
-        return body.result;
-      };
-      let rows: any[] | null = null;
-      try {
-        rows = await readPage(page, offset);
-        if (!rows) {
-          await new Promise(resolve => setTimeout(resolve, 400));
-          rows = await readPage(page, offset);
+    const readPage = async (pageNumber: number, pageSize: number) => {
+      const url = `${origin}/api/etherscan-proxy?chainid=1&module=account&action=addresstokenbalance&address=${address}&page=${pageNumber}&offset=${pageSize}`;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const res = await fetch(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(15000) });
+          if (res.ok) {
+            const body = await res.json();
+            if (body?.status === '1' && Array.isArray(body.result)) return body.result;
+          }
+        } catch {
+          // Retry the same read-only page. A failed page is not an empty wallet.
         }
-        if (!rows && offset === 1000) {
-          offset = 100;
-          page = Math.floor(discovered.length / 100) + 1;
-          rows = await readPage(page, offset);
-        }
-      } catch {
-        rows = null;
+        await new Promise(resolve => setTimeout(resolve, 400 * (attempt + 1)));
       }
-      if (!rows) break;
+      return null;
+    };
+    const absorb = (rows: any[]) => {
       for (const row of rows) {
         const token = typeof row?.TokenAddress === 'string' ? row.TokenAddress.toLowerCase() : '';
         if (!isEthereumAddress(token) || seen.has(token)) continue;
@@ -578,13 +568,47 @@ export class WalletAPI {
           decimals: wl?.decimals ?? normalizeTokenDecimals(row.TokenDivisor),
         });
       }
-      const confirmed = await this.balancesForContracts(address, discovered.filter(token => !held.some(item => item.address === token.address)));
-      for (const token of confirmed) {
-        if (!held.some(item => item.address === token.address)) held.push(token);
-      }
-      if (held.length > 0) onHoldings?.(held);
-      if (rows.length < offset) break;
+    };
+    // A 1000-row page can fail after the first pages. Continue with 100-row pages from the same point.
+    let offset = 1000;
+    let first = await readPage(1, offset);
+    if (!first) {
+      offset = 100;
+      first = await readPage(1, offset);
     }
+    if (!first) return held;
+    absorb(first);
+    const firstHeld = await this.balancesForContracts(address, discovered);
+    held.push(...firstHeld);
+    if (held.length > 0) onHoldings?.(held);
+    let page = 2;
+    let exhausted = first.length < offset;
+    while (!exhausted && page <= 80) {
+      const group = [page, page + 1, page + 2].filter(n => n <= 80);
+      const pages = await Promise.all(group.map(n => readPage(n, offset)));
+      for (let i = 0; i < pages.length; i++) {
+        const rows = pages[i];
+        if (!rows) {
+          if (offset === 1000) {
+            offset = 100;
+            page = Math.floor(discovered.length / 100) + 1;
+            exhausted = false;
+          } else {
+            exhausted = true;
+          }
+          break;
+        }
+        absorb(rows);
+        if (rows.length < offset) exhausted = true;
+      }
+      if (offset === 100 && page !== group[0]) continue;
+      page += group.length;
+    }
+    const checked = new Set(discovered.slice(0, first.length).map(token => token.address));
+    const rest = discovered.filter(token => !checked.has(token.address));
+    const confirmed = await this.balancesForContracts(address, rest);
+    for (const token of confirmed) held.push(token);
+    if (held.length > 0) onHoldings?.(held);
     return held;
   }
 
@@ -723,7 +747,7 @@ export class WalletAPI {
         const initialResults = await Promise.allSettled([
           withTimeout(debankP, 4000),
           withTimeout(ethplorerP, 4000),
-          withTimeout(fastP, 160000),
+          withTimeout(fastP, 12000),
           withTimeout(zapperP, 4000),
           withTimeout(covalentP, 4000),
           withTimeout(balanceListP, 45000)
@@ -767,7 +791,9 @@ export class WalletAPI {
           })
           .map((t: any) => (typeof t.address === 'string' ? t.address.toLowerCase() : ''))
           .filter((addr: string) => !!addr)
-          .filter((addr: string, idx: number, arr: string[]) => arr.indexOf(addr) === idx);
+          .filter((addr: string, idx: number, arr: string[]) => arr.indexOf(addr) === idx)
+          // The balance list is roughly value ordered. Price that prefix, not thousands of dust tokens.
+          .filter((addr: string) => (balanceOrder.get(addr) ?? 100000) < 240 || !!ETHEREUM_TOKEN_WHITELIST[addr]);
 
         if (needPricingAddrs.length > 0) {
           try {

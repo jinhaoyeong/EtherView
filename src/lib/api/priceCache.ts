@@ -4,6 +4,7 @@
  */
 
 import { getDexTokenQuote } from '@/lib/providers/dexscreener'
+import { isWhitelisted } from '@/lib/config/tokenWhitelist'
 
 export interface TokenPrice {
   symbol: string;
@@ -404,7 +405,7 @@ export class PriceCache {
 
     for (const addr of normalized) {
       const cached = this.prices.get(addr);
-      if (cached && this.isPriceValid(cached) && (cached.liquidityUSD || 0) >= 5000) {
+      if (cached && this.isPriceValid(cached) && ((cached.liquidityUSD || 0) >= 5000 || isWhitelisted(addr, 1))) {
         result[addr] = cached.priceUSD;
       } else {
         missing.push(addr);

@@ -798,6 +798,14 @@ export class WalletAPI {
         if (needPricingAddrs.length > 0) {
           try {
             const priceMap = await priceCache.fetchTokenPricesByAddress(needPricingAddrs);
+            const missingLiquidity = needPricingAddrs.filter(addr => {
+              const cached = priceCache.getPriceInfo('', addr);
+              return (priceMap[addr] > 0) && !(cached?.liquidityUSD && cached.liquidityUSD > 0) && !ETHEREUM_TOKEN_WHITELIST[addr];
+            }).slice(0, 16);
+            for (const addr of missingLiquidity) {
+              const extra = await priceCache.fetchTokenPricesByAddress([addr]);
+              if (extra[addr] > 0) priceMap[addr] = extra[addr];
+            }
             for (const [k, tok] of merged.entries()) {
               const addr = typeof tok.address === 'string' ? tok.address.toLowerCase() : '';
               if (addr) {

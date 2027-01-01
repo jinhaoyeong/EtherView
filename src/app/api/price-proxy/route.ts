@@ -505,18 +505,21 @@ export async function GET(req: NextRequest) {
         const ethUsd = ethQuote && ethQuote.usd > 0 ? ethQuote.usd : 0
         const rpcLiquidity = await fillUniswapLiquidity(stillNeedsLiquidity, ethUsd || 1600)
         for (const [address, liquidityUsd] of Object.entries(rpcLiquidity)) {
-          if (result[address]) result[address].liquidityUsd = liquidityUsd
+          if (result[address] && (!(result[address].liquidityUsd) || liquidityUsd > (result[address].liquidityUsd || 0))) {
+            result[address].liquidityUsd = liquidityUsd
+          }
         }
       }
+      // A thin Uniswap V2 pair is not the whole market. Keep the deeper V3 WETH pool when it is larger.
       const missingV3 = addresses.filter(a => {
         const quote = result[a.toLowerCase()]
-        return quote && quote.usd > 0 && !(typeof quote.liquidityUsd === 'number' && quote.liquidityUsd > 0) && !WHITELIST_MAINNET[a.toLowerCase()]
+        return quote && quote.usd > 0 && !WHITELIST_MAINNET[a.toLowerCase()] && (!(typeof quote.liquidityUsd === 'number') || quote.liquidityUsd < 50_000)
       })
       if (missingV3.length > 0 && Date.now() - budgetStart < BUDGET_MS) {
         const ethUsd = ethQuote && ethQuote.usd > 0 ? ethQuote.usd : 0
         const v3Liquidity = await fillUniswapV3Liquidity(missingV3, ethUsd || 1600, budgetStart + BUDGET_MS)
         for (const [address, liquidityUsd] of Object.entries(v3Liquidity)) {
-          if (result[address]) result[address].liquidityUsd = liquidityUsd
+          if (result[address] && liquidityUsd > (result[address].liquidityUsd || 0)) result[address].liquidityUsd = liquidityUsd
         }
       }
 

@@ -772,15 +772,6 @@ export class WalletAPI {
         if (needPricingAddrs.length > 0) {
           try {
             const priceMap = await priceCache.fetchTokenPricesByAddress(needPricingAddrs);
-            // A large batch skips Uniswap reserve pricing. Retry the first unquoted balance-list tokens in small groups.
-            const retry = needPricingAddrs.filter(addr => balanceOrder.has(addr) && !(priceMap[addr] > 0)).slice(0, 40);
-            for (let i = 0; i < retry.length; i += 5) {
-              const chunk = retry.slice(i, i + 5);
-              const extra = await priceCache.fetchTokenPricesByAddress(chunk);
-              for (const addr of chunk) {
-                if (extra[addr] > 0) priceMap[addr] = extra[addr];
-              }
-            }
             for (const [k, tok] of merged.entries()) {
               const addr = typeof tok.address === 'string' ? tok.address.toLowerCase() : '';
               if (addr) {

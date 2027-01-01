@@ -108,16 +108,21 @@ async function fetchFromCMC(addresses: string[]): Promise<Record<string, { usd: 
 // Helper function to fetch from Dexscreener using new provider
 async function rpcEthCall(to: string, data: string): Promise<string | null> {
   try {
-    const response = await fetch('https://cloudflare-eth.com', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': 'EtherView/1.0' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_call', params: [{ to, data }, 'latest'] }),
-      signal: AbortSignal.timeout(8000),
-      cache: 'no-store',
-    })
-    if (!response.ok) return null
-    const body = await response.json() as { result?: unknown }
-    return typeof body.result === 'string' && body.result.startsWith('0x') ? body.result : null
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await fetch('https://cloudflare-eth.com', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': 'EtherView/1.0' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_call', params: [{ to, data }, 'latest'] }),
+        signal: AbortSignal.timeout(8000),
+        cache: 'no-store',
+      })
+      if (response.ok) {
+        const body = await response.json() as { result?: unknown }
+        if (typeof body.result === 'string' && body.result.startsWith('0x')) return body.result
+      }
+      if (attempt === 0) await new Promise(resolve => setTimeout(resolve, 300))
+    }
+    return null
   } catch {
     return null
   }
@@ -129,7 +134,7 @@ async function fillUniswapLiquidity(addresses: string[], ethUsd: number): Promis
   const factory = '0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f'
   const weth = 'c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2'
   let index = 0
-  const workers = Array.from({ length: Math.min(3, addresses.length) }, async () => {
+  const workers = Array.from({ length: Math.min(1, addresses.length) }, async () => {
     while (index < addresses.length) {
       const address = addresses[index++]
       const token = address.toLowerCase().slice(2).padStart(64, '0')
@@ -280,7 +285,7 @@ export async function GET(req: NextRequest) {
     }
     if (type === 'token') {
       const budgetStart = Date.now()
-      const BUDGET_MS = 18000
+      const BUDGET_MS = 28000
       const addressesParam = url.searchParams.get('addresses') || ''
       const addresses = Array.from(new Set(addressesParam.split(',').map(s => s.trim().toLowerCase()).filter(Boolean)))
       if (addresses.length > 100 || addresses.some(a => !isEthereumAddress(a))) return NextResponse.json({ error: 'Invalid Ethereum addresses or more than 100 addresses' }, { status: 400 })

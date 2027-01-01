@@ -357,7 +357,7 @@ async function fetchRoutescanHistory(params: URLSearchParams): Promise<ExplorerH
         cache: 'no-store',
       });
       if (response.ok || (response.status !== 429 && response.status < 500)) break;
-      if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 2000 * (attempt + 1)));
+      if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
     }
     if (!response || !response.ok) {
       routescanRetryAt = Date.now() + 1_000;

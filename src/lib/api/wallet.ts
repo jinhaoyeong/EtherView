@@ -337,8 +337,8 @@ export class WalletAPI {
       let allTransactions: any[] = [];
 
       try {
-        const offset = 100;
-        const maxPages = 12;
+        const offset = 1000;
+        const maxPages = 2;
         const maxRecords = 1200;
         // One history page at a time. Parallel pages share one Blockscout cursor
         // and the Worker gets HTTP 429 when those reads overlap.
@@ -376,7 +376,7 @@ export class WalletAPI {
             failedPages += lengths.filter(len => len < 0).length;
             const reachedEnd = lengths.some(len => len > -1 && len < offset) || allTransactions.length >= maxRecords;
             if (reachedEnd) break;
-            await new Promise(resolve => setTimeout(resolve, 800));
+            await new Promise(resolve => setTimeout(resolve, 200));
           }
           return { failedPages, attemptedPages };
         };
@@ -1138,7 +1138,7 @@ export class WalletAPI {
             const priceMap = new Map<string, number>();
             for (const [key, token] of uniqueTokens.entries()) {
               const batched = token.address ? batchPrices[token.address.toLowerCase()] : 0;
-              const price = typeof batched === 'number' && batched > 0 ? batched : await this.getTokenPrice(token.symbol, token.address);
+              const price = typeof batched === 'number' && batched > 0 ? batched : 0;
               priceMap.set(key, price);
             }
 
@@ -1149,7 +1149,7 @@ export class WalletAPI {
               const value = parseFloat(tx.value || '0') / Math.pow(10, decimals);
 
               const tokenKey = tx.contractAddress?.toLowerCase() || tx.tokenSymbol?.toLowerCase();
-              const tokenPrice = priceMap.get(tokenKey) ?? await this.getTokenPrice(tx.tokenSymbol, tx.contractAddress);
+              const tokenPrice = priceMap.get(tokenKey) ?? 0;
               const valueUSD = observedValueUSD(value, tokenPrice);
 
               return {

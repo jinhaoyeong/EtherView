@@ -316,7 +316,7 @@ class DexscreenerProvider {
   private async fetchTokenBatch(addresses: string[]): Promise<DexPair[] | null> {
     const ok = await this.checkRateLimit();
     if (!ok) return null;
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 2; attempt++) {
       this.requestCount++;
       const response = await fetch(
         `${this.TOKENS_URL}/${addresses.join(',')}`,
@@ -328,8 +328,8 @@ class DexscreenerProvider {
           signal: AbortSignal.timeout(8000)
         }
       );
-      if (response.status === 429 && attempt < 2) {
-        await new Promise(resolve => setTimeout(resolve, 1500 * (attempt + 1)));
+      if (response.status === 429 && attempt < 1) {
+        await new Promise(resolve => setTimeout(resolve, 400));
         continue;
       }
       if (!response.ok) {

@@ -376,7 +376,7 @@ export class WalletAPI {
             failedPages += lengths.filter(len => len < 0).length;
             const reachedEnd = lengths.some(len => len > -1 && len < offset) || allTransactions.length >= maxRecords;
             if (reachedEnd) break;
-            await new Promise(resolve => setTimeout(resolve, 150));
+            await new Promise(resolve => setTimeout(resolve, 800));
           }
           return { failedPages, attemptedPages };
         };

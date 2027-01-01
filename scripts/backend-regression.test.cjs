@@ -941,6 +941,7 @@ test('Portfolio discovery waits for token history instead of painting a partial 
   assert.match(source, /AbortSignal\.timeout\(45000\)/);
   assert.match(source, /withTimeout\(fastP, 12000\)/);
   assert.match(source, /balanceOrder\.get\(addr\) \?\? 100000\) < 240/);
+  assert.match(source, /Later pages are dust and must not hold the list/);
   assert.match(source, /const maxPages = 12/);
   assert.match(source, /const offset = 100/);
   assert.match(source, /const batchSize = 3/);

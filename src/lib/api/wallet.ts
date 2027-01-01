@@ -569,7 +569,7 @@ export class WalletAPI {
         });
       }
     };
-    // A 1000-row page can fail after the first pages. Continue with 100-row pages from the same point.
+    // The first 1000 balance rows contain the matched holdings. Later pages are dust and must not hold the list.
     let offset = 1000;
     let first = await readPage(1, offset);
     if (!first) {
@@ -581,34 +581,19 @@ export class WalletAPI {
     const firstHeld = await this.balancesForContracts(address, discovered);
     held.push(...firstHeld);
     if (held.length > 0) onHoldings?.(held);
-    let page = 2;
-    let exhausted = first.length < offset;
-    while (!exhausted && page <= 80) {
-      const group = [page, page + 1, page + 2].filter(n => n <= 80);
-      const pages = await Promise.all(group.map(n => readPage(n, offset)));
-      for (let i = 0; i < pages.length; i++) {
-        const rows = pages[i];
-        if (!rows) {
-          if (offset === 1000) {
-            offset = 100;
-            page = Math.floor(discovered.length / 100) + 1;
-            exhausted = false;
-          } else {
-            exhausted = true;
-          }
-          break;
-        }
+    if (offset === 100 && first.length === 100) {
+      for (let page = 2; page <= 10 && discovered.length < 1000; page++) {
+        const rows = await readPage(page, 100);
+        if (!rows) break;
         absorb(rows);
-        if (rows.length < offset) exhausted = true;
+        if (rows.length < 100) break;
       }
-      if (offset === 100 && page !== group[0]) continue;
-      page += group.length;
+      const checked = new Set(discovered.slice(0, first.length).map(token => token.address));
+      const rest = discovered.filter(token => !checked.has(token.address));
+      const confirmed = await this.balancesForContracts(address, rest);
+      for (const token of confirmed) held.push(token);
+      if (held.length > 0) onHoldings?.(held);
     }
-    const checked = new Set(discovered.slice(0, first.length).map(token => token.address));
-    const rest = discovered.filter(token => !checked.has(token.address));
-    const confirmed = await this.balancesForContracts(address, rest);
-    for (const token of confirmed) held.push(token);
-    if (held.length > 0) onHoldings?.(held);
     return held;
   }
 
@@ -744,15 +729,25 @@ export class WalletAPI {
           }
         };
 
-        const initialResults = await Promise.allSettled([
-          withTimeout(debankP, 4000),
-          withTimeout(ethplorerP, 4000),
-          withTimeout(fastP, 12000),
-          withTimeout(zapperP, 4000),
-          withTimeout(covalentP, 4000),
-          withTimeout(balanceListP, 45000)
-        ]);
-
+        const balanceResult = await withTimeout(balanceListP, 20000);
+        const balanceTokens = Array.isArray(balanceResult) ? balanceResult : partialBalances;
+        const initialResults = balanceTokens.length > 0
+          ? await Promise.allSettled([
+              withTimeout(debankP, 1500),
+              withTimeout(ethplorerP, 1500),
+              Promise.resolve([] as any[]),
+              withTimeout(zapperP, 1500),
+              withTimeout(covalentP, 1500),
+              Promise.resolve(balanceTokens)
+            ])
+          : await Promise.allSettled([
+              withTimeout(debankP, 4000),
+              withTimeout(ethplorerP, 4000),
+              withTimeout(fastP, 12000),
+              withTimeout(zapperP, 4000),
+              withTimeout(covalentP, 4000),
+              Promise.resolve(balanceTokens)
+            ]);
         let gotAny = false;
         initialResults.forEach((r, index) => {
           if (r.status === 'fulfilled' && r.value === '__timeout__' && index === 2) historyTimedOut = true;
@@ -772,10 +767,6 @@ export class WalletAPI {
 
         this.rememberListingPrices(Array.from(merged.values()));
         const balanceOrder = new Map<string, number>();
-        const balanceResult = initialResults[5];
-        const balanceTokens = balanceResult.status === 'fulfilled' && Array.isArray(balanceResult.value)
-          ? balanceResult.value
-          : partialBalances;
         balanceTokens.forEach((token: any, index: number) => {
           const addr = typeof token?.address === 'string' ? token.address.toLowerCase() : '';
           if (addr && !balanceOrder.has(addr)) balanceOrder.set(addr, index);
@@ -798,13 +789,21 @@ export class WalletAPI {
         if (needPricingAddrs.length > 0) {
           try {
             const priceMap = await priceCache.fetchTokenPricesByAddress(needPricingAddrs);
-            const missingLiquidity = needPricingAddrs.filter(addr => {
-              const cached = priceCache.getPriceInfo('', addr);
-              return (priceMap[addr] > 0) && !((cached?.liquidityUSD || 0) >= 5000) && !ETHEREUM_TOKEN_WHITELIST[addr];
-            }).slice(0, 16);
-            for (const addr of missingLiquidity) {
+            const unsupported = Array.from(merged.values()).flatMap((token: any) => {
+              const addr = typeof token?.address === 'string' ? token.address.toLowerCase() : '';
+              if (!addr || ETHEREUM_TOKEN_WHITELIST[addr]) return [];
+              const price = (priceMap[addr] > 0 ? priceMap[addr] : 0) || (typeof token.priceUSD === 'number' ? token.priceUSD : 0);
+              if (!(price > 0)) return [];
+              const balance = parseFloat((token.balance || '0').toString()) || 0;
+              const liquidity = priceCache.getPriceInfo('', addr)?.liquidityUSD || token.liquidityUSD || 0;
+              const value = price * balance;
+              return value > 1000 && (!(liquidity > 0) || value > liquidity * 0.5) ? [addr] : [];
+            }).slice(0, 8);
+            for (const addr of unsupported) {
+              const before = priceCache.getPriceInfo('', addr)?.liquidityUSD || 0;
               const extra = await priceCache.fetchTokenPricesByAddress([addr]);
-              if (extra[addr] > 0) priceMap[addr] = extra[addr];
+              const after = priceCache.getPriceInfo('', addr)?.liquidityUSD || 0;
+              if (extra[addr] > 0 && after >= before) priceMap[addr] = extra[addr];
             }
             for (const [k, tok] of merged.entries()) {
               const addr = typeof tok.address === 'string' ? tok.address.toLowerCase() : '';

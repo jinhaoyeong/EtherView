@@ -541,7 +541,7 @@ export async function GET(req: NextRequest) {
           const dexPrices = await dexscreenerProvider.getBatchTokenPrices(needsLiquidity)
           dexPrices.forEach((priceInfo, address) => {
             const quote = result[address.toLowerCase()]
-            if (quote && priceInfo.liquidityUsd && priceInfo.liquidityUsd > 0) quote.liquidityUsd = priceInfo.liquidityUsd
+            if (quote && priceInfo.liquidityUsd && priceInfo.liquidityUsd > (quote.liquidityUsd || 0)) quote.liquidityUsd = priceInfo.liquidityUsd
           })
         } catch {
           // A missing liquidity reading leaves the unverified quote uncounted.

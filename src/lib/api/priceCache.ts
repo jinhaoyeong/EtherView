@@ -421,8 +421,9 @@ export class PriceCache {
     }
 
     const start = Date.now();
-    const BUDGET_MS = 25000;
-    for (const chunk of chunks) {
+    const BUDGET_MS = 40000;
+    let nextChunk = 0;
+    const runChunk = async (chunk: string[]) => {
       for (let attempt = 0; attempt < 2; attempt++) {
         let failed = false;
         try {
@@ -438,6 +439,9 @@ export class PriceCache {
                 const now = Date.now()
                 const src = entry.source || 'proxy'
                 const ttl = this.CACHE_DURATION[src as keyof typeof this.CACHE_DURATION] || 5 * 60 * 1000
+                const previous = this.prices.get(addr.toLowerCase())
+                const nextLiquidity = typeof entry?.liquidityUsd === 'number' && entry.liquidityUsd > 0 ? entry.liquidityUsd : undefined
+                const keptLiquidity = Math.max(previous?.liquidityUSD || 0, nextLiquidity || 0) || undefined
                 this.prices.set(
                   addr.toLowerCase(),
                   {
@@ -449,7 +453,7 @@ export class PriceCache {
                     confidence: typeof entry?.confidence === 'number' ? entry.confidence : 0.5,
                     lastUpdated: now,
                     expiresAt: now + ttl,
-                    liquidityUSD: typeof entry?.liquidityUsd === 'number' && entry.liquidityUsd > 0 ? entry.liquidityUsd : undefined,
+                    liquidityUSD: keptLiquidity,
                   }
                 )
                 result[addr.toLowerCase()] = p
@@ -465,10 +469,14 @@ export class PriceCache {
         if (!failed || attempt === 1 || Date.now() - start > BUDGET_MS) break;
         await new Promise(resolve => setTimeout(resolve, 800));
       }
-      if (Date.now() - start > BUDGET_MS) {
-        break;
+    };
+    const workers = Array.from({ length: Math.min(3, chunks.length) }, async () => {
+      while (nextChunk < chunks.length && Date.now() - start <= BUDGET_MS) {
+        const chunk = chunks[nextChunk++];
+        await runChunk(chunk);
       }
-    }
+    });
+    await Promise.all(workers);
 
     return result;
   }

@@ -132,11 +132,19 @@ async function loadSnapshotPage(baseUrl: URL, snapshot: Snapshot, timeout: numbe
   const url = new URL(baseUrl);
   for (const [key, value] of snapshot.next ?? []) url.searchParams.set(key, value);
   try {
-    const response = await fetch(url, {
+    let response = await fetch(url, {
       headers: historyHeaders(),
       signal: AbortSignal.timeout(Math.min(PAGE_TIMEOUT_MS, timeout)),
       cache: 'no-store',
     });
+    if (response.status === 429) {
+      await new Promise(resolve => setTimeout(resolve, 800));
+      response = await fetch(url, {
+        headers: historyHeaders(),
+        signal: AbortSignal.timeout(Math.min(PAGE_TIMEOUT_MS, timeout)),
+        cache: 'no-store',
+      });
+    }
     if (!response.ok) throw new Error('Public history provider unavailable');
     const body = asRecord(await response.json());
     if (!body || !Array.isArray(body.items)) throw new Error('Invalid public history response');

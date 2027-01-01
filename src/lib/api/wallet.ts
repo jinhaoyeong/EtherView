@@ -355,8 +355,13 @@ export class WalletAPI {
               const url = typeof window === 'undefined'
                 ? this.buildProxyUrl({ chainid: '1', module: 'account', action: 'tokentx', address, page: String(page), offset: String(offset), sort: 'desc' })
                 : `${window.location.origin}/api/etherscan-proxy?chainid=1&module=account&action=tokentx&address=${address}&page=${page}&offset=${offset}&sort=desc`;
-              const p = fetch(url, { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(45000) })
-                .then(res => res.ok ? res.json() : null)
+              const readPage = async () => {
+                const res = await fetch(url, { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(45000) });
+                if (!res.ok) return null;
+                return res.json();
+              };
+              const p = readPage()
+                .then(async data => data || (await new Promise(resolve => setTimeout(resolve, 600)).then(readPage)))
                 .then(data => {
                   if (!data || data.status !== '1' || !Array.isArray(data.result)) return -1;
                   allTransactions = allTransactions.concat(data.result);

@@ -619,11 +619,13 @@ export class WalletAPI {
 
         const debankP = this.getAllTokensDebank(address);
         const ethplorerP = this.getAllTokensEthplorer(address);
+        const pricedAddrs = new Set<string>();
         const emitHoldings = (tokens: any[]) => {
           if (!onProgress || !Array.isArray(tokens) || tokens.length === 0) return;
           const addresses = tokens
             .map((token: any) => (typeof token.address === 'string' ? token.address.toLowerCase() : ''))
-            .filter(Boolean);
+            .filter((addr: string) => addr && !pricedAddrs.has(addr));
+          addresses.forEach((addr: string) => pricedAddrs.add(addr));
           void priceCache.fetchTokenPricesByAddress(addresses).then(() => {
             onProgress(tokens.map((token: any) => {
               const addressLower = typeof token.address === 'string' ? token.address.toLowerCase() : '';
@@ -697,10 +699,12 @@ export class WalletAPI {
                 const fetchedPrice = priceMap[addr];
                 if ((currentPrice === 0 || !isFinite(currentPrice)) && typeof fetchedPrice === 'number' && fetchedPrice > 0) {
                   const balNum = parseFloat((tok.balance || '0').toString()) || 0;
+                  const cached = priceCache.getPriceInfo(tok.symbol, addr);
                   merged.set(k, {
                     ...tok,
                     priceUSD: fetchedPrice,
                     valueUSD: fetchedPrice * balNum,
+                    liquidityUSD: cached?.liquidityUSD || tok.liquidityUSD,
                     hasNoPriceData: false
                   });
                 }

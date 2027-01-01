@@ -479,7 +479,9 @@ export async function GET(req: NextRequest) {
       }
 
       const stillUnquoted = fresh.filter(a => !result[a.toLowerCase()])
-      if (stillUnquoted.length > 0 && Date.now() - budgetStart < BUDGET_MS) {
+      // A full portfolio batch can contain hundreds of unquoted dust tokens.
+      // Reserve-price those only for a small retry, so the holding list is not blocked on RPC reads.
+      if (stillUnquoted.length > 0 && stillUnquoted.length <= 5 && Date.now() - budgetStart < BUDGET_MS) {
         const ethUsd = ethQuote && ethQuote.usd > 0 ? ethQuote.usd : 1600
         const uniswapQuotes = await fillUniswapQuotes(stillUnquoted, ethUsd, budgetStart + BUDGET_MS)
         for (const [address, quote] of Object.entries(uniswapQuotes)) {

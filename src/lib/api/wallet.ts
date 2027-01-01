@@ -538,19 +538,33 @@ export class WalletAPI {
     const origin = typeof window !== 'undefined' ? window.location.origin : WalletAPI.getBaseURL();
     const discovered: Array<{ address: string; symbol: string; name: string; decimals: number }> = [];
     const seen = new Set<string>();
-    // 1000-row pages keep the current balance list to a few requests. A failed page stops discovery.
-    for (let page = 1; page <= 10; page++) {
-      const url = `${origin}/api/etherscan-proxy?chainid=1&module=account&action=addresstokenbalance&address=${address}&page=${page}&offset=1000`;
-      let rows: any[] = [];
-      try {
+    // Prefer 1000-row pages. If the Worker rejects a later page, retry once and then continue in pages of 100.
+    let offset = 1000;
+    for (let page = 1; page <= 80; page++) {
+      const readPage = async (pageNumber: number, pageSize: number) => {
+        const url = `${origin}/api/etherscan-proxy?chainid=1&module=account&action=addresstokenbalance&address=${address}&page=${pageNumber}&offset=${pageSize}`;
         const res = await fetch(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(15000) });
-        if (!res.ok) break;
+        if (!res.ok) return null;
         const body = await res.json();
-        if (body?.status !== '1' || !Array.isArray(body.result)) break;
-        rows = body.result;
+        if (body?.status !== '1' || !Array.isArray(body.result)) return null;
+        return body.result;
+      };
+      let rows: any[] | null = null;
+      try {
+        rows = await readPage(page, offset);
+        if (!rows) {
+          await new Promise(resolve => setTimeout(resolve, 400));
+          rows = await readPage(page, offset);
+        }
+        if (!rows && offset === 1000) {
+          offset = 100;
+          page = Math.floor(discovered.length / 100) + 1;
+          rows = await readPage(page, offset);
+        }
       } catch {
-        break;
+        rows = null;
       }
+      if (!rows) break;
       for (const row of rows) {
         const token = typeof row?.TokenAddress === 'string' ? row.TokenAddress.toLowerCase() : '';
         if (!isEthereumAddress(token) || seen.has(token)) continue;
@@ -567,7 +581,7 @@ export class WalletAPI {
         const first = await this.balancesForContracts(address, discovered);
         if (first.length > 0) onHoldings?.(first);
       }
-      if (rows.length < 1000) break;
+      if (rows.length < offset) break;
     }
     return this.balancesForContracts(address, discovered);
   }
@@ -679,28 +693,9 @@ export class WalletAPI {
 
         const debankP = this.getAllTokensDebank(address);
         const ethplorerP = this.getAllTokensEthplorer(address);
-        const pricedAddrs = new Set<string>();
         const emitHoldings = (tokens: any[]) => {
           if (!onProgress || !Array.isArray(tokens) || tokens.length === 0) return;
-          const addresses = tokens
-            .map((token: any) => (typeof token.address === 'string' ? token.address.toLowerCase() : ''))
-            .filter((addr: string) => addr && !pricedAddrs.has(addr));
-          addresses.forEach((addr: string) => pricedAddrs.add(addr));
-          void priceCache.fetchTokenPricesByAddress(addresses).then(() => {
-            onProgress(tokens.map((token: any) => {
-              const addressLower = typeof token.address === 'string' ? token.address.toLowerCase() : '';
-              const cached = priceCache.getPriceInfo(token.symbol, addressLower);
-              const priceUSD = cached && cached.priceUSD > 0 ? cached.priceUSD : (typeof token.priceUSD === 'number' ? token.priceUSD : 0);
-              const balanceNum = parseFloat((token.balance || '0').toString()) || 0;
-              return {
-                ...token,
-                priceUSD,
-                valueUSD: priceUSD * balanceNum,
-                liquidityUSD: cached?.liquidityUSD || token.liquidityUSD,
-                hasNoPriceData: !(priceUSD > 0),
-              };
-            }));
-          }).catch(() => onProgress(tokens));
+          onProgress(tokens);
         };
         const fastP = this.getAllTokens(address, emitHoldings);
         const balanceListP = this.getCurrentTokenBalances(address, emitHoldings);
@@ -745,8 +740,23 @@ export class WalletAPI {
         }
 
         this.rememberListingPrices(Array.from(merged.values()));
+        const balanceOrder = new Map<string, number>();
+        const balanceResult = initialResults[5];
+        if (balanceResult.status === 'fulfilled' && Array.isArray(balanceResult.value)) {
+          balanceResult.value.forEach((token: any, index: number) => {
+            const addr = typeof token?.address === 'string' ? token.address.toLowerCase() : '';
+            if (addr && !balanceOrder.has(addr)) balanceOrder.set(addr, index);
+          });
+        }
         const needPricingAddrs = Array.from(merged.values())
           .filter((t: any) => !(typeof t.priceUSD === 'number' && Number.isFinite(t.priceUSD) && t.priceUSD > 0))
+          .sort((a: any, b: any) => {
+            const aAddr = typeof a.address === 'string' ? a.address.toLowerCase() : '';
+            const bAddr = typeof b.address === 'string' ? b.address.toLowerCase() : '';
+            const aRank = balanceOrder.has(aAddr) ? balanceOrder.get(aAddr)! : 100000;
+            const bRank = balanceOrder.has(bAddr) ? balanceOrder.get(bAddr)! : 100000;
+            return aRank - bRank;
+          })
           .map((t: any) => (typeof t.address === 'string' ? t.address.toLowerCase() : ''))
           .filter((addr: string) => !!addr)
           .filter((addr: string, idx: number, arr: string[]) => arr.indexOf(addr) === idx);

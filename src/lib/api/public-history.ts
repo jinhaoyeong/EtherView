@@ -360,12 +360,12 @@ async function fetchRoutescanHistory(params: URLSearchParams): Promise<ExplorerH
       if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 800 * (attempt + 1)));
     }
     if (!response || !response.ok) {
-      routescanRetryAt = Date.now() + 5_000;
+      routescanRetryAt = Date.now() + 1_000;
       return null;
     }
     const body = asRecord(await response.json());
     if (!body || body.status !== '1' || !Array.isArray(body.result)) {
-      routescanRetryAt = Date.now() + 5_000;
+      routescanRetryAt = Date.now() + 1_000;
       return null;
     }
     const result = body.result.flatMap(item => {

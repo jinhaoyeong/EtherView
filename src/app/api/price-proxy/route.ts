@@ -106,6 +106,50 @@ async function fetchFromCMC(addresses: string[]): Promise<Record<string, { usd: 
 }
 
 // Helper function to fetch from Dexscreener using new provider
+async function rpcEthCall(to: string, data: string): Promise<string | null> {
+  try {
+    const response = await fetch('https://cloudflare-eth.com', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_call', params: [{ to, data }, 'latest'] }),
+      signal: AbortSignal.timeout(8000),
+      cache: 'no-store',
+    })
+    if (!response.ok) return null
+    const body = await response.json() as { result?: unknown }
+    return typeof body.result === 'string' && body.result.startsWith('0x') ? body.result : null
+  } catch {
+    return null
+  }
+}
+
+async function fillUniswapLiquidity(addresses: string[], ethUsd: number): Promise<Record<string, number>> {
+  const liquidity: Record<string, number> = {}
+  if (!(ethUsd > 0)) return liquidity
+  const factory = '0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f'
+  const weth = 'c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2'
+  let index = 0
+  const workers = Array.from({ length: Math.min(3, addresses.length) }, async () => {
+    while (index < addresses.length) {
+      const address = addresses[index++]
+      const token = address.toLowerCase().slice(2).padStart(64, '0')
+      const pairWord = await rpcEthCall(factory, `0xe6a43905${token}${weth.padStart(64, '0')}`)
+      const pair = pairWord ? `0x${pairWord.slice(-40)}` : ''
+      if (!/^0x[0-9a-f]{40}$/.test(pair) || pair === '0x0000000000000000000000000000000000000000') continue
+      const reserves = await rpcEthCall(pair, '0x0902f1ac')
+      const token0 = await rpcEthCall(pair, '0x0dfe1681')
+      if (!reserves || !token0 || reserves.length < 130) continue
+      const reserve0 = Number(BigInt(`0x${reserves.slice(2, 66)}`))
+      const reserve1 = Number(BigInt(`0x${reserves.slice(66, 130)}`))
+      const wethReserve = token0.slice(-40) === weth ? reserve0 : reserve1
+      const liquidityUsd = 2 * (wethReserve / 1e18) * ethUsd
+      if (Number.isFinite(liquidityUsd) && liquidityUsd > 0) liquidity[address.toLowerCase()] = liquidityUsd
+    }
+  })
+  await Promise.all(workers)
+  return liquidity
+}
+
 async function fetchFromLlama(addresses: string[]): Promise<Record<string, { usd: number; source: string; confidence: number }>> {
   const result: Record<string, { usd: number; source: string; confidence: number }> = {}
   if (addresses.length === 0) return result
@@ -374,6 +418,17 @@ export async function GET(req: NextRequest) {
           })
         } catch {
           // A missing liquidity reading leaves the unverified quote uncounted.
+        }
+      }
+      const stillNeedsLiquidity = fresh.filter(a => {
+        const quote = result[a.toLowerCase()]
+        return quote && quote.usd > 0 && !(typeof quote.liquidityUsd === 'number' && quote.liquidityUsd > 0) && !WHITELIST_MAINNET[a.toLowerCase()]
+      })
+      if (stillNeedsLiquidity.length > 0 && Date.now() - budgetStart < BUDGET_MS) {
+        const ethUsd = ethQuote && ethQuote.usd > 0 ? ethQuote.usd : 0
+        const rpcLiquidity = await fillUniswapLiquidity(stillNeedsLiquidity, ethUsd || 1600)
+        for (const [address, liquidityUsd] of Object.entries(rpcLiquidity)) {
+          if (result[address]) result[address].liquidityUsd = liquidityUsd
         }
       }
 

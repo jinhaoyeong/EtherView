@@ -68,7 +68,7 @@ const nativeAddress = "0x0000000000000000000000000000000000000000";
 function bounded<T>(
   promise: Promise<T>,
   signal: AbortSignal,
-  milliseconds = 120_000,
+  milliseconds = 180_000,
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     let finished = false;
@@ -121,6 +121,11 @@ async function loadPortfolio(
     bounded(WalletAPI.fetchETHPrice(), signal),
   ]);
   if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+  if (tokensResult.status !== "fulfilled") {
+    throw tokensResult.reason instanceof Error
+      ? tokensResult.reason
+      : new Error("Token balances could not be retrieved");
+  }
   const nativeBalance =
     nativeResult.status === "fulfilled" ? nativeResult.value : null;
   const nativePrice =

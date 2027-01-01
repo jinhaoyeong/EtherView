@@ -522,6 +522,19 @@ export async function GET(req: NextRequest) {
           if (result[address] && liquidityUsd > (result[address].liquidityUsd || 0)) result[address].liquidityUsd = liquidityUsd
         }
       }
+      const stillMissingLiquidity = addresses.filter(a => {
+        const quote = result[a.toLowerCase()]
+        return quote && quote.usd > 0 && !(typeof quote.liquidityUsd === 'number' && quote.liquidityUsd > 0) && !WHITELIST_MAINNET[a.toLowerCase()]
+      })
+      if (stillMissingLiquidity.length > 0 && Date.now() - budgetStart < BUDGET_MS) {
+        const ethUsd = ethQuote && ethQuote.usd > 0 ? ethQuote.usd : 1600
+        for (const address of stillMissingLiquidity) {
+          if (Date.now() - budgetStart >= BUDGET_MS) break
+          const retry = await fillUniswapV3Liquidity([address], ethUsd, budgetStart + BUDGET_MS)
+          const liquidityUsd = retry[address.toLowerCase()]
+          if (result[address.toLowerCase()] && liquidityUsd > 0) result[address.toLowerCase()].liquidityUsd = liquidityUsd
+        }
+      }
 
       const dexMissing = fresh.filter(a => !result[a.toLowerCase()])
       if (dexMissing.length > 0 && Date.now() - budgetStart < BUDGET_MS) {

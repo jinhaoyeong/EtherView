@@ -107,20 +107,29 @@ async function fetchFromCMC(addresses: string[]): Promise<Record<string, { usd: 
 
 // Helper function to fetch from Dexscreener using new provider
 async function rpcEthCall(to: string, data: string): Promise<string | null> {
-  try {
-    const response = await fetch('https://cloudflare-eth.com', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': 'EtherView/1.0' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_call', params: [{ to, data }, 'latest'] }),
-      signal: AbortSignal.timeout(8000),
-      cache: 'no-store',
-    })
-    if (!response.ok) return null
-    const body = await response.json() as { result?: unknown }
-    return typeof body.result === 'string' && body.result.startsWith('0x') ? body.result : null
-  } catch {
-    return null
+  const endpoints = [
+    process.env.ALCHEMY_API_KEY ? `https://eth-mainnet.g.alchemy.com/v2/${process.env.ALCHEMY_API_KEY}` : null,
+    'https://ethereum.publicnode.com',
+    'https://cloudflare-eth.com',
+    'https://eth.llamarpc.com',
+  ].filter((endpoint): endpoint is string => !!endpoint)
+  for (const endpoint of endpoints) {
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': 'EtherView/1.0' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_call', params: [{ to, data }, 'latest'] }),
+        signal: AbortSignal.timeout(8000),
+        cache: 'no-store',
+      })
+      if (!response.ok) continue
+      const body = await response.json() as { result?: unknown }
+      if (typeof body.result === 'string' && body.result.startsWith('0x')) return body.result
+    } catch {
+      // Try the next read-only RPC. A rate-limited endpoint is not retried here.
+    }
   }
+  return null
 }
 
 async function fillUniswapQuotes(addresses: string[], ethUsd: number, deadline: number): Promise<Record<string, { usd: number; liquidityUsd: number }>> {

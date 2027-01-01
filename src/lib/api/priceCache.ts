@@ -415,20 +415,20 @@ export class PriceCache {
     if (missing.length === 0) return result;
 
     const chunks: string[][] = [];
-    const batchSize = 20;
+    const batchSize = 8;
     for (let i = 0; i < missing.length; i += batchSize) {
       chunks.push(missing.slice(i, i + batchSize));
     }
 
     const start = Date.now();
-    const BUDGET_MS = 70000;
+    const BUDGET_MS = 25000;
     let nextChunk = 0;
     const runChunk = async (chunk: string[]) => {
       for (let attempt = 0; attempt < 2; attempt++) {
         let failed = false;
         try {
           const origin = typeof window !== 'undefined' ? window.location.origin : (process.env.NEXTAUTH_URL || `http://localhost:${process.env.PORT || 3000}`);
-          const res = await fetch(`${origin}/api/price-proxy?type=token&addresses=${chunk.join(',')}`, { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(50000) })
+          const res = await fetch(`${origin}/api/price-proxy?type=token&addresses=${chunk.join(',')}`, { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(20000) })
           if (!res.ok) failed = true;
           if (res.ok) {
             const data = await res.json()

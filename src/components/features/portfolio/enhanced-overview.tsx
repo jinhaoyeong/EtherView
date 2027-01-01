@@ -134,7 +134,34 @@ function writeCachedPortfolio(address: string, portfolio: Portfolio) {
   } catch {}
 }
 
-function keepPreviousQuotes(previous: Portfolio, next: Portfolio): Portfolio {
+function quoteStoreKey(address: string) {
+  return `etherview:quotes:${address.toLowerCase()}`;
+}
+
+function readStoredQuotes(address: string): Portfolio | null {
+  if (typeof localStorage === "undefined") return null;
+  try {
+    const raw = localStorage.getItem(quoteStoreKey(address));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { ts?: number; tokens?: Token[] };
+    if (!parsed?.ts || Date.now() - parsed.ts > 30 * 60 * 1000 || !Array.isArray(parsed.tokens)) return null;
+    return { tokens: parsed.tokens } as Portfolio;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredQuotes(address: string, portfolio: Portfolio) {
+  if (typeof localStorage === "undefined") return;
+  const tokens = portfolio.tokens.filter((token) => !token.hasNoPriceData && token.priceUSD > 0);
+  if (tokens.length === 0) return;
+  try {
+    localStorage.setItem(quoteStoreKey(address), JSON.stringify({ ts: Date.now(), tokens }));
+  } catch {}
+}
+
+function keepPreviousQuotes(previous: Portfolio | null, next: Portfolio): Portfolio {
+  if (!previous) return next;
   const prior = new Map(previous.tokens.map((token) => [token.address, token]));
   const tokens = next.tokens.map((token) => {
     if (!token.hasNoPriceData && token.priceUSD > 0) return token;
@@ -382,7 +409,8 @@ export function EnhancedOverview({ walletAddress }: { walletAddress: string }) {
       if (refresh && previousTokens > 0 && tokenCount === 0) {
         throw new Error("Refresh returned no token holdings");
       }
-      const stable = previous ? keepPreviousQuotes(previous, next) : next;
+      const stable = keepPreviousQuotes(previous ?? readStoredQuotes(walletAddress), next);
+      writeStoredQuotes(walletAddress, stable);
       lastPortfolio.current = stable;
       writeCachedPortfolio(walletAddress, stable);
       setPreview(stable);

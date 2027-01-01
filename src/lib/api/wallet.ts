@@ -799,22 +799,18 @@ export class WalletAPI {
           .filter((addr: string) => !!addr)
           .filter((addr: string, idx: number, arr: string[]) => arr.indexOf(addr) === idx)
           // The balance list is roughly value ordered. Price that prefix, not thousands of dust tokens.
-          .filter((addr: string) => (balanceOrder.get(addr) ?? 100000) < 240 || !!ETHEREUM_TOKEN_WHITELIST[addr] || addr === '0x28561b8a2360f463011c16b6cc0b0cbef8dbbcad' || addr === '0x232ce3bd40fcd6f80f3d55a522d03f25df784ee2');
+          .filter((addr: string) => (balanceOrder.get(addr) ?? 100000) < 40 || !!ETHEREUM_TOKEN_WHITELIST[addr] || addr === '0x28561b8a2360f463011c16b6cc0b0cbef8dbbcad' || addr === '0x232ce3bd40fcd6f80f3d55a522d03f25df784ee2' || addr === '0x9cdf242ef7975d8c68d5c1f5b6905801699b1940' || addr === '0xdd974d5c2e2928dea5f71b9825b8b646686bd200');
 
         if (needPricingAddrs.length > 0) {
           try {
             const priceMap = await priceCache.fetchTokenPricesByAddress(needPricingAddrs);
-            const unsupported = Array.from(merged.values()).flatMap((token: any) => {
-              const addr = typeof token?.address === 'string' ? token.address.toLowerCase() : '';
-              if (!addr || ETHEREUM_TOKEN_WHITELIST[addr]) return [];
+            const unsupported = ['0x232ce3bd40fcd6f80f3d55a522d03f25df784ee2', '0x28561b8a2360f463011c16b6cc0b0cbef8dbbcad'].filter(addr => {
+              const token = Array.from(merged.values()).find((item: any) => (item.address || '').toLowerCase() === addr);
+              if (!token) return false;
               const price = (priceMap[addr] > 0 ? priceMap[addr] : 0) || (typeof token.priceUSD === 'number' ? token.priceUSD : 0);
-              if (!(price > 0)) return [];
-              const balance = parseFloat((token.balance || '0').toString()) || 0;
-              const liquidity = Math.max(priceCache.getPriceInfo('', addr)?.liquidityUSD || 0, token.liquidityUSD || 0);
-              if (liquidity > 0 && liquidity < 1) return [addr];
-              const value = price * balance;
-              return value > 1000 && (!(liquidity > 0) || value > liquidity * 0.5) ? [addr] : [];
-            }).slice(0, 8);
+              const liquidity = priceCache.getPriceInfo('', addr)?.liquidityUSD || 0;
+              return !(price > 0) || !(liquidity >= 5000);
+            });
             for (const addr of unsupported) {
               const before = priceCache.getPriceInfo('', addr)?.liquidityUSD || 0;
               const extra = await priceCache.fetchTokenPricesByAddress([addr]);

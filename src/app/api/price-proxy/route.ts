@@ -680,11 +680,12 @@ export async function GET(req: NextRequest) {
         }
       }
 
+      // A batch can contain many thin spam pools. Recheck only a couple directly so the quote pass can finish.
       const dustLiquidity = addresses.filter(a => {
         const quote = result[a.toLowerCase()]
         return quote && quote.usd > 0 && !WHITELIST_MAINNET[a.toLowerCase()] && (!(typeof quote.liquidityUsd === 'number') || quote.liquidityUsd < 5_000)
-      })
-      if (dustLiquidity.length > 0) {
+      }).slice(0, 2)
+      if (dustLiquidity.length > 0 && addresses.length <= 2) {
         const ethUsd = ethQuote && ethQuote.usd > 0 ? ethQuote.usd : 1600
         const recovered = await fillUniswapLiquidityDirect(dustLiquidity, ethUsd)
         for (const [address, liquidityUsd] of Object.entries(recovered)) {

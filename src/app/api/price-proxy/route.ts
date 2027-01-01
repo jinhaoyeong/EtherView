@@ -356,7 +356,7 @@ export async function GET(req: NextRequest) {
     }
     if (type === 'token') {
       const budgetStart = Date.now()
-      const BUDGET_MS = 18000
+      const BUDGET_MS = 28000
       const addressesParam = url.searchParams.get('addresses') || ''
       const addresses = Array.from(new Set(addressesParam.split(',').map(s => s.trim().toLowerCase()).filter(Boolean)))
       if (addresses.length > 100 || addresses.some(a => !isEthereumAddress(a))) return NextResponse.json({ error: 'Invalid Ethereum addresses or more than 100 addresses' }, { status: 400 })
@@ -513,7 +513,7 @@ export async function GET(req: NextRequest) {
       // A thin Uniswap V2 pair is not the whole market. Keep the deeper V3 WETH pool when it is larger.
       const missingV3 = addresses.filter(a => {
         const quote = result[a.toLowerCase()]
-        return quote && quote.usd > 0 && !WHITELIST_MAINNET[a.toLowerCase()] && (!(typeof quote.liquidityUsd === 'number') || quote.liquidityUsd < 50_000)
+        return quote && quote.usd > 0 && !WHITELIST_MAINNET[a.toLowerCase()] && (!(typeof quote.liquidityUsd === 'number') || quote.liquidityUsd < 5_000)
       })
       if (missingV3.length > 0 && Date.now() - budgetStart < BUDGET_MS) {
         const ethUsd = ethQuote && ethQuote.usd > 0 ? ethQuote.usd : 0

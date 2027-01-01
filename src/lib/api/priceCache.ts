@@ -470,7 +470,7 @@ export class PriceCache {
         await new Promise(resolve => setTimeout(resolve, 800));
       }
     };
-    const workers = Array.from({ length: Math.min(3, chunks.length) }, async () => {
+    const workers = Array.from({ length: Math.min(4, chunks.length) }, async () => {
       while (nextChunk < chunks.length && Date.now() - start <= BUDGET_MS) {
         const chunk = chunks[nextChunk++];
         await runChunk(chunk);

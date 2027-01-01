@@ -748,11 +748,11 @@ export class WalletAPI {
         const balanceTokens = Array.isArray(balanceResult) ? balanceResult : partialBalances;
         const initialResults = balanceTokens.length > 0
           ? await Promise.allSettled([
-              withTimeout(debankP, 1500),
-              withTimeout(ethplorerP, 1500),
+              withTimeout(debankP, 400),
+              withTimeout(ethplorerP, 400),
               Promise.resolve([] as any[]),
-              withTimeout(zapperP, 1500),
-              withTimeout(covalentP, 1500),
+              withTimeout(zapperP, 400),
+              withTimeout(covalentP, 400),
               Promise.resolve(balanceTokens)
             ])
           : await Promise.allSettled([
@@ -799,17 +799,19 @@ export class WalletAPI {
           .filter((addr: string) => !!addr)
           .filter((addr: string, idx: number, arr: string[]) => arr.indexOf(addr) === idx)
           // The balance list is roughly value ordered. Price that prefix, not thousands of dust tokens.
-          .filter((addr: string) => (balanceOrder.get(addr) ?? 100000) < 40 || !!ETHEREUM_TOKEN_WHITELIST[addr] || addr === '0x28561b8a2360f463011c16b6cc0b0cbef8dbbcad' || addr === '0x232ce3bd40fcd6f80f3d55a522d03f25df784ee2' || addr === '0x9cdf242ef7975d8c68d5c1f5b6905801699b1940' || addr === '0xdd974d5c2e2928dea5f71b9825b8b646686bd200');
+          .filter((addr: string) => (balanceOrder.get(addr) ?? 100000) < 24 || !!ETHEREUM_TOKEN_WHITELIST[addr] || addr === '0x28561b8a2360f463011c16b6cc0b0cbef8dbbcad' || addr === '0x232ce3bd40fcd6f80f3d55a522d03f25df784ee2' || addr === '0xc18360217d8f7ab5e7c516566761ea12ce7f9d72' || addr === '0x9cdf242ef7975d8c68d5c1f5b6905801699b1940' || addr === '0xdd974d5c2e2928dea5f71b9825b8b646686bd200');
 
         if (needPricingAddrs.length > 0) {
           try {
             const priceMap = await priceCache.fetchTokenPricesByAddress(needPricingAddrs);
-            const unsupported = ['0x232ce3bd40fcd6f80f3d55a522d03f25df784ee2', '0x28561b8a2360f463011c16b6cc0b0cbef8dbbcad'].filter(addr => {
+            const unsupported = ['0x232ce3bd40fcd6f80f3d55a522d03f25df784ee2', '0x28561b8a2360f463011c16b6cc0b0cbef8dbbcad', '0xc18360217d8f7ab5e7c516566761ea12ce7f9d72'].filter(addr => {
               const token = Array.from(merged.values()).find((item: any) => (item.address || '').toLowerCase() === addr);
               if (!token) return false;
               const price = (priceMap[addr] > 0 ? priceMap[addr] : 0) || (typeof token.priceUSD === 'number' ? token.priceUSD : 0);
               const liquidity = priceCache.getPriceInfo('', addr)?.liquidityUSD || 0;
-              return !(price > 0) || !(liquidity >= 5000);
+              const balance = parseFloat((token.balance || '0').toString()) || 0;
+              if (!(price > 0) || !(liquidity > 0)) return true;
+              return price * balance > liquidity * 0.5;
             });
             for (const addr of unsupported) {
               const before = priceCache.getPriceInfo('', addr)?.liquidityUSD || 0;

@@ -80,8 +80,9 @@ export async function batchBalanceOf(wallet: string, contracts: Array<{ address:
   const chunkSize = 80
   const out: Record<string, string> = {}
 
-  for (let i = 0; i < contracts.length; i += chunkSize) {
-    const chunk = contracts.slice(i, i + chunkSize)
+  const chunks: Array<typeof contracts> = []
+  for (let i = 0; i < contracts.length; i += chunkSize) chunks.push(contracts.slice(i, i + chunkSize))
+  await mapPool(chunks, 4, async (chunk) => {
     const calls = chunk.map(c => ({ target: c.address, callData: erc20Iface.encodeFunctionData('balanceOf', [wallet]) }))
     const data = mcIface.encodeFunctionData('tryAggregate', [false, calls])
     let success = false
@@ -113,6 +114,6 @@ export async function batchBalanceOf(wallet: string, contracts: Array<{ address:
         } catch { /* Leave the token unread so another source can supply the balance. */ }
       })
     }
-  }
+  })
   return out
 }

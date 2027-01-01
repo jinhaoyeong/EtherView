@@ -220,7 +220,7 @@ async function fillUniswapLiquidity(addresses: string[], ethUsd: number): Promis
     const reserve1 = Number(BigInt(`0x${reserves.slice(66, 130)}`))
     const wethReserve = token0.slice(-40) === weth ? reserve0 : reserve1
     const liquidityUsd = 2 * (wethReserve / 1e18) * ethUsd
-    if (Number.isFinite(liquidityUsd) && liquidityUsd > 0) liquidity[item.address] = liquidityUsd
+    if (Number.isFinite(liquidityUsd) && liquidityUsd >= 1) liquidity[item.address] = liquidityUsd
   })
   return liquidity
 }
@@ -242,7 +242,7 @@ async function fillUniswapLiquidityDirect(addresses: string[], ethUsd: number): 
     const reserve1 = Number(BigInt(`0x${reserves.slice(66, 130)}`))
     const wethReserve = token0.slice(-40) === weth ? reserve0 : reserve1
     const liquidityUsd = 2 * (wethReserve / 1e18) * ethUsd
-    if (Number.isFinite(liquidityUsd) && liquidityUsd > 0) liquidity[address.toLowerCase()] = liquidityUsd
+    if (Number.isFinite(liquidityUsd) && liquidityUsd >= 1) liquidity[address.toLowerCase()] = liquidityUsd
   }
   return liquidity
 }
@@ -267,7 +267,7 @@ async function fillUniswapV3Liquidity(addresses: string[], ethUsd: number, deadl
         if (!balanceWord) continue
         const wethBalance = Number(BigInt(balanceWord)) / 1e18
         const liquidityUsd = 2 * wethBalance * ethUsd
-        if (Number.isFinite(liquidityUsd) && liquidityUsd > best) best = liquidityUsd
+        if (Number.isFinite(liquidityUsd) && liquidityUsd >= 1 && liquidityUsd > best) best = liquidityUsd
       }
       if (best > 0) liquidity[address.toLowerCase()] = best
     }
@@ -406,7 +406,7 @@ export async function GET(req: NextRequest) {
     }
     if (type === 'token') {
       const budgetStart = Date.now()
-      const BUDGET_MS = 18000
+      const BUDGET_MS = 28000
       const addressesParam = url.searchParams.get('addresses') || ''
       const addresses = Array.from(new Set(addressesParam.split(',').map(s => s.trim().toLowerCase()).filter(Boolean)))
       if (addresses.length > 100 || addresses.some(a => !isEthereumAddress(a))) return NextResponse.json({ error: 'Invalid Ethereum addresses or more than 100 addresses' }, { status: 400 })
@@ -541,7 +541,7 @@ export async function GET(req: NextRequest) {
           const dexPrices = await dexscreenerProvider.getBatchTokenPrices(needsLiquidity)
           dexPrices.forEach((priceInfo, address) => {
             const quote = result[address.toLowerCase()]
-            if (quote && priceInfo.liquidityUsd && priceInfo.liquidityUsd > (quote.liquidityUsd || 0)) quote.liquidityUsd = priceInfo.liquidityUsd
+            if (quote && priceInfo.liquidityUsd && priceInfo.liquidityUsd >= 1 && priceInfo.liquidityUsd > (quote.liquidityUsd || 0)) quote.liquidityUsd = priceInfo.liquidityUsd
           })
         } catch {
           // A missing liquidity reading leaves the unverified quote uncounted.
@@ -677,6 +677,18 @@ export async function GET(req: NextRequest) {
               }
             }
           } catch {}
+        }
+      }
+
+      const dustLiquidity = addresses.filter(a => {
+        const quote = result[a.toLowerCase()]
+        return quote && quote.usd > 0 && !WHITELIST_MAINNET[a.toLowerCase()] && (!(typeof quote.liquidityUsd === 'number') || quote.liquidityUsd < 1)
+      })
+      if (dustLiquidity.length > 0) {
+        const ethUsd = ethQuote && ethQuote.usd > 0 ? ethQuote.usd : 1600
+        const recovered = await fillUniswapLiquidityDirect(dustLiquidity, ethUsd)
+        for (const [address, liquidityUsd] of Object.entries(recovered)) {
+          if (result[address] && liquidityUsd >= 1) result[address].liquidityUsd = liquidityUsd
         }
       }
 

@@ -795,7 +795,8 @@ export class WalletAPI {
               const price = (priceMap[addr] > 0 ? priceMap[addr] : 0) || (typeof token.priceUSD === 'number' ? token.priceUSD : 0);
               if (!(price > 0)) return [];
               const balance = parseFloat((token.balance || '0').toString()) || 0;
-              const liquidity = priceCache.getPriceInfo('', addr)?.liquidityUSD || token.liquidityUSD || 0;
+              const liquidity = Math.max(priceCache.getPriceInfo('', addr)?.liquidityUSD || 0, token.liquidityUSD || 0);
+              if (liquidity > 0 && liquidity < 1) return [addr];
               const value = price * balance;
               return value > 1000 && (!(liquidity > 0) || value > liquidity * 0.5) ? [addr] : [];
             }).slice(0, 8);

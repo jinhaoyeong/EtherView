@@ -37,7 +37,7 @@ export interface ExplorerHistoryResponse {
   status: '1';
   message: 'OK';
   result: ExplorerHistoryRecord[];
-  source: 'blockscout' | 'routescan';
+  source: 'blockscout' | 'routescan' | 'rpc';
   partial: boolean;
   limit: number;
 }
@@ -188,6 +188,95 @@ async function loadSnapshotPage(baseUrl: URL, snapshot: Snapshot, timeout: numbe
   }
 }
 
+const TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+const RPC_URL = 'https://cloudflare-eth.com';
+let rpcSnapshot: { address: string; action: string; records: ExplorerHistoryRecord[]; expires: number } | null = null;
+
+async function rpcCall(method: string, params: unknown[]): Promise<unknown> {
+  const response = await fetch(RPC_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    signal: AbortSignal.timeout(8000),
+    cache: 'no-store',
+  });
+  if (!response.ok) throw new Error('RPC unavailable');
+  const body = asRecord(await response.json());
+  if (!body || body.error || body.result === undefined) throw new Error('RPC unavailable');
+  return body.result;
+}
+
+async function fetchRpcTransferHistory(params: URLSearchParams): Promise<ExplorerHistoryResponse | null> {
+  const address = params.get('address');
+  const action = params.get('action');
+  if (!isEthereumAddress(address) || action !== 'tokentx') return null;
+  const page = Number(params.get('page') || 1);
+  const offset = Number(params.get('offset') || 50);
+  const wallet = address.toLowerCase();
+  try {
+    if (!rpcSnapshot || rpcSnapshot.address !== wallet || rpcSnapshot.action !== action || Date.now() > rpcSnapshot.expires) {
+      const latestHex = await rpcCall('eth_blockNumber', []);
+      if (typeof latestHex !== 'string') return null;
+      const latest = Number.parseInt(latestHex, 16);
+      const topicAddress = `0x${wallet.slice(2).padStart(64, '0')}`;
+      const logs: RecordData[] = [];
+      const windows = 24;
+      for (let i = 0; i < windows; i++) {
+        const end = latest - i * 800;
+        const start = Math.max(0, end - 799);
+        for (const topics of [[TRANSFER_TOPIC, null, topicAddress], [TRANSFER_TOPIC, topicAddress]]) {
+          const result = await rpcCall('eth_getLogs', [{ fromBlock: `0x${start.toString(16)}`, toBlock: `0x${end.toString(16)}`, topics }]);
+          if (Array.isArray(result)) {
+            for (const item of result) {
+              const log = asRecord(item);
+              if (log) logs.push(log);
+            }
+          }
+        }
+      }
+      const contracts = Array.from(new Set(logs.map(log => typeof log.address === 'string' ? log.address.toLowerCase() : '').filter(addr => isEthereumAddress(addr))));
+      const decimals = new Map<string, string>();
+      for (const contract of contracts.slice(0, 200)) {
+        try {
+          const raw = await rpcCall('eth_call', [{ to: contract, data: '0x313ce567' }, 'latest']);
+          const value = typeof raw === 'string' ? Number.parseInt(raw, 16) : NaN;
+          decimals.set(contract, Number.isInteger(value) && value >= 0 && value <= 255 ? String(value) : '18');
+        } catch {
+          decimals.set(contract, '18');
+        }
+      }
+      const records: ExplorerHistoryRecord[] = [];
+      for (const log of logs) {
+        const contract = typeof log.address === 'string' ? log.address.toLowerCase() : '';
+        const topics = Array.isArray(log.topics) ? log.topics : [];
+        if (!isEthereumAddress(contract) || topics.length < 3) continue;
+        const from = `0x${String(topics[1]).slice(-40)}`;
+        const to = `0x${String(topics[2]).slice(-40)}`;
+        const value = typeof log.data === 'string' ? BigInt(log.data).toString() : '0';
+        records.push({
+          hash: typeof log.transactionHash === 'string' ? log.transactionHash : '',
+          blockNumber: String(Number.parseInt(String(log.blockNumber || '0x0'), 16)),
+          timeStamp: '0',
+          from,
+          to,
+          value,
+          contractAddress: contract,
+          tokenSymbol: 'TOKEN',
+          tokenName: 'Token',
+          tokenDecimal: decimals.get(contract) || '18',
+          logIndex: typeof log.logIndex === 'string' ? String(Number.parseInt(log.logIndex, 16)) : undefined,
+        });
+      }
+      records.sort((a, b) => Number(b.blockNumber) - Number(a.blockNumber));
+      rpcSnapshot = { address: wallet, action, records, expires: Date.now() + 30_000 };
+    }
+    const start = (page - 1) * offset;
+    return { status: '1', message: 'OK', result: rpcSnapshot.records.slice(start, start + offset), source: 'rpc', partial: false, limit: MAX_RECORDS };
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchPublicHistory(params: URLSearchParams): Promise<ExplorerHistoryResponse> {
   const address = params.get('address');
   const action = params.get('action');
@@ -233,7 +322,7 @@ export async function fetchPublicHistory(params: URLSearchParams): Promise<Explo
     catch { failedAfterPartial = true; break; }
   }
   if (snapshot.records.length === 0 && failedAfterPartial) {
-    const fallback = await fetchRoutescanHistory(params);
+    const fallback = await fetchRoutescanHistory(params) || await fetchRpcTransferHistory(params);
     if (fallback) return fallback;
     throw new Error('Public history provider unavailable');
   }
@@ -260,11 +349,19 @@ async function fetchRoutescanHistory(params: URLSearchParams): Promise<ExplorerH
   const contract = params.get('contractaddress');
   if (contract && isEthereumAddress(contract)) url.searchParams.set('contractaddress', contract.toLowerCase());
   try {
-    const response = await fetch(url, {
+    let response = await fetch(url, {
       headers: { Accept: 'application/json', 'User-Agent': 'EtherView/1.0' },
       signal: AbortSignal.timeout(PAGE_TIMEOUT_MS),
       cache: 'no-store',
     });
+    if (response.status === 429) {
+      await new Promise(resolve => setTimeout(resolve, 1200));
+      response = await fetch(url, {
+        headers: { Accept: 'application/json', 'User-Agent': 'EtherView/1.0' },
+        signal: AbortSignal.timeout(PAGE_TIMEOUT_MS),
+        cache: 'no-store',
+      });
+    }
     if (!response.ok) {
       routescanRetryAt = Date.now() + 5_000;
       return null;

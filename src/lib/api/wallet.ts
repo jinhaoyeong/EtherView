@@ -541,34 +541,31 @@ export class WalletAPI {
     const held: any[] = [];
     const readPage = async (pageNumber: number, pageSize: number) => {
       const url = `${origin}/api/etherscan-proxy?chainid=1&module=account&action=addresstokenbalance&address=${address}&page=${pageNumber}&offset=${pageSize}`;
-      try {
+      const readProxy = async () => {
         const res = await fetch(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(8000) });
-        if (res.ok) {
-          const body = await res.json();
-          if (body?.status === '1' && Array.isArray(body.result)) return body.result;
-        }
-      } catch {
-        // The Worker lookup failed. The browser can still read the same balance list.
-      }
-      // The Worker can be rate limited while the browser can still read Routescan.
-      if (typeof window !== 'undefined') {
-        try {
-          const direct = new URL('https://api.routescan.io/v2/network/mainnet/evm/1/etherscan/api');
-          direct.searchParams.set('module', 'account');
-          direct.searchParams.set('action', 'addresstokenbalance');
-          direct.searchParams.set('address', address.toLowerCase());
-          direct.searchParams.set('page', String(pageNumber));
-          direct.searchParams.set('offset', String(pageSize));
-          const res = await fetch(direct, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(15000) });
-          if (res.ok) {
-            const body = await res.json();
-            if (body?.status === '1' && Array.isArray(body.result)) return body.result;
-          }
-        } catch {
-          // A failed direct read is still not an empty wallet.
-        }
-      }
-      return null;
+        if (!res.ok) return null;
+        const body = await res.json();
+        return body?.status === '1' && Array.isArray(body.result) ? body.result : null;
+      };
+      const readDirect = async () => {
+        if (typeof window === 'undefined') return null;
+        const direct = new URL('https://api.routescan.io/v2/network/mainnet/evm/1/etherscan/api');
+        direct.searchParams.set('module', 'account');
+        direct.searchParams.set('action', 'addresstokenbalance');
+        direct.searchParams.set('address', address.toLowerCase());
+        direct.searchParams.set('page', String(pageNumber));
+        direct.searchParams.set('offset', String(pageSize));
+        const res = await fetch(direct, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(15000) });
+        if (!res.ok) return null;
+        const body = await res.json();
+        return body?.status === '1' && Array.isArray(body.result) ? body.result : null;
+      };
+      // The Worker lookup can stall. The browser reads the same Routescan list at the same time.
+      const raced = await Promise.any([
+        readProxy().then(rows => rows || Promise.reject(new Error('proxy'))),
+        readDirect().then(rows => rows || Promise.reject(new Error('direct'))),
+      ]).catch(() => null);
+      return raced;
     };
     const absorb = (rows: any[]) => {
       for (const row of rows) {

@@ -406,7 +406,7 @@ export async function GET(req: NextRequest) {
     }
     if (type === 'token') {
       const budgetStart = Date.now()
-      const BUDGET_MS = 28000
+      const BUDGET_MS = 8000
       const addressesParam = url.searchParams.get('addresses') || ''
       const addresses = Array.from(new Set(addressesParam.split(',').map(s => s.trim().toLowerCase()).filter(Boolean)))
       if (addresses.length > 100 || addresses.some(a => !isEthereumAddress(a))) return NextResponse.json({ error: 'Invalid Ethereum addresses or more than 100 addresses' }, { status: 400 })
@@ -564,7 +564,7 @@ export async function GET(req: NextRequest) {
         const quote = result[a.toLowerCase()]
         return quote && quote.usd > 0 && !WHITELIST_MAINNET[a.toLowerCase()] && (!(typeof quote.liquidityUsd === 'number') || quote.liquidityUsd < 5_000)
       })
-      if (thinLiquidity.length > 0 && Date.now() - budgetStart < BUDGET_MS) {
+      if (thinLiquidity.length > 0 && addresses.length <= 2 && Date.now() - budgetStart < BUDGET_MS) {
         const ethUsd = ethQuote && ethQuote.usd > 0 ? ethQuote.usd : 1600
         const directLiquidity = await fillUniswapLiquidityDirect(thinLiquidity, ethUsd)
         for (const [address, liquidityUsd] of Object.entries(directLiquidity)) {
@@ -576,7 +576,7 @@ export async function GET(req: NextRequest) {
         const quote = result[a.toLowerCase()]
         return quote && quote.usd > 0 && !WHITELIST_MAINNET[a.toLowerCase()] && (!(typeof quote.liquidityUsd === 'number') || quote.liquidityUsd < 5_000)
       })
-      if (missingV3.length > 0 && Date.now() - budgetStart < BUDGET_MS) {
+      if (missingV3.length > 0 && addresses.length <= 2 && Date.now() - budgetStart < BUDGET_MS) {
         const ethUsd = ethQuote && ethQuote.usd > 0 ? ethQuote.usd : 0
         const v3Liquidity = await fillUniswapV3Liquidity(missingV3, ethUsd || 1600, budgetStart + BUDGET_MS)
         for (const [address, liquidityUsd] of Object.entries(v3Liquidity)) {
@@ -587,7 +587,7 @@ export async function GET(req: NextRequest) {
         const quote = result[a.toLowerCase()]
         return quote && quote.usd > 0 && !(typeof quote.liquidityUsd === 'number' && quote.liquidityUsd > 0) && !WHITELIST_MAINNET[a.toLowerCase()]
       })
-      if (stillMissingLiquidity.length > 0 && Date.now() - budgetStart < BUDGET_MS) {
+      if (stillMissingLiquidity.length > 0 && addresses.length <= 2 && Date.now() - budgetStart < BUDGET_MS) {
         const ethUsd = ethQuote && ethQuote.usd > 0 ? ethQuote.usd : 1600
         for (const address of stillMissingLiquidity) {
           if (Date.now() - budgetStart >= BUDGET_MS) break

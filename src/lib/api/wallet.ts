@@ -534,6 +534,66 @@ export class WalletAPI {
     }
   }
 
+  static async getCurrentTokenBalances(address: string, onHoldings?: (tokens: any[]) => void): Promise<any[]> {
+    const origin = typeof window !== 'undefined' ? window.location.origin : WalletAPI.getBaseURL();
+    const discovered: Array<{ address: string; symbol: string; name: string; decimals: number }> = [];
+    const seen = new Set<string>();
+    // 1000-row pages keep the current balance list to a few requests. A failed page stops discovery.
+    for (let page = 1; page <= 10; page++) {
+      const url = `${origin}/api/etherscan-proxy?chainid=1&module=account&action=addresstokenbalance&address=${address}&page=${page}&offset=1000`;
+      let rows: any[] = [];
+      try {
+        const res = await fetch(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(15000) });
+        if (!res.ok) break;
+        const body = await res.json();
+        if (body?.status !== '1' || !Array.isArray(body.result)) break;
+        rows = body.result;
+      } catch {
+        break;
+      }
+      for (const row of rows) {
+        const token = typeof row?.TokenAddress === 'string' ? row.TokenAddress.toLowerCase() : '';
+        if (!isEthereumAddress(token) || seen.has(token)) continue;
+        seen.add(token);
+        const wl = ETHEREUM_TOKEN_WHITELIST[token];
+        discovered.push({
+          address: token,
+          symbol: wl?.symbol || (typeof row.TokenSymbol === 'string' && row.TokenSymbol ? row.TokenSymbol : 'TOKEN'),
+          name: wl?.name || (typeof row.TokenName === 'string' && row.TokenName ? row.TokenName : 'Unknown token'),
+          decimals: wl?.decimals ?? normalizeTokenDecimals(row.TokenDivisor),
+        });
+      }
+      if (page === 1 && discovered.length > 0) {
+        const first = await this.balancesForContracts(address, discovered);
+        if (first.length > 0) onHoldings?.(first);
+      }
+      if (rows.length < 1000) break;
+    }
+    return this.balancesForContracts(address, discovered);
+  }
+
+  private static async balancesForContracts(address: string, contracts: Array<{ address: string; symbol: string; name: string; decimals: number }>): Promise<any[]> {
+    if (contracts.length === 0) return [];
+    const { batchBalanceOf } = await import('../eth/multicall');
+    const balanceMap = await batchBalanceOf(address, contracts.map(token => ({ address: token.address, decimals: token.decimals })));
+    return contracts.flatMap(token => {
+      const balanceNum = parseFloat(balanceMap[token.address.toLowerCase()] || '0');
+      if (!Number.isFinite(balanceNum) || balanceNum <= 0) return [];
+      return [{
+        symbol: token.symbol,
+        name: token.name,
+        address: token.address,
+        decimals: token.decimals,
+        balance: balanceNum.toString(),
+        priceUSD: 0,
+        valueUSD: 0,
+        hasNoPriceData: true,
+        verified: !!ETHEREUM_TOKEN_WHITELIST[token.address.toLowerCase()],
+        chain: 'eth',
+      }];
+    });
+  }
+
   static async getAllTokensEthplorer(address: string): Promise<any[]> {
     try {
       const origin = typeof window !== 'undefined' ? window.location.origin : WalletAPI.getBaseURL();
@@ -643,6 +703,7 @@ export class WalletAPI {
           }).catch(() => onProgress(tokens));
         };
         const fastP = this.getAllTokens(address, emitHoldings);
+        const balanceListP = this.getCurrentTokenBalances(address, emitHoldings);
         const zapperP = this.getAllTokensZapper(address);
         const covalentP = this.getAllTokensCovalent(address);
 
@@ -663,7 +724,8 @@ export class WalletAPI {
           withTimeout(ethplorerP, 4000),
           withTimeout(fastP, 160000),
           withTimeout(zapperP, 4000),
-          withTimeout(covalentP, 4000)
+          withTimeout(covalentP, 4000),
+          withTimeout(balanceListP, 45000)
         ]);
 
         let gotAny = false;

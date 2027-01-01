@@ -6,7 +6,42 @@ export const runtime = 'nodejs';
 const cache = new Map<string, { data: unknown; timestamp: number }>();
 const CACHE_MS = 30_000;
 const inflight = new Map<string, Promise<unknown>>();
-const ACCOUNT_ACTIONS = new Set(['balance', 'tokenbalance', 'txlist', 'tokentx']);
+const ACCOUNT_ACTIONS = new Set(['balance', 'tokenbalance', 'txlist', 'tokentx', 'addresstokenbalance']);
+
+async function fetchRoutescanTokenBalances(params: URLSearchParams) {
+  const address = params.get('address');
+  if (!address || !isEthereumAddress(address)) throw new Error('Invalid token balance query');
+  const url = new URL('https://api.routescan.io/v2/network/mainnet/evm/1/etherscan/api');
+  url.searchParams.set('module', 'account');
+  url.searchParams.set('action', 'addresstokenbalance');
+  url.searchParams.set('address', address.toLowerCase());
+  url.searchParams.set('page', params.get('page') || '1');
+  url.searchParams.set('offset', params.get('offset') || '100');
+  const response = await fetch(url, {
+    headers: { Accept: 'application/json', 'User-Agent': 'EtherView/1.0' },
+    signal: AbortSignal.timeout(12_000),
+    cache: 'no-store',
+  });
+  if (!response.ok) throw new Error('Token balance provider unavailable');
+  const body = await response.json() as { status?: unknown; result?: unknown };
+  if (body.status !== '1' || !Array.isArray(body.result)) throw new Error('Token balance provider unavailable');
+  const result = body.result.flatMap(item => {
+    if (!item || typeof item !== 'object') return [];
+    const row = item as Record<string, unknown>;
+    const token = typeof row.TokenAddress === 'string' ? row.TokenAddress.toLowerCase() : '';
+    const quantity = typeof row.TokenQuantity === 'string' ? row.TokenQuantity : '';
+    const divisor = Number(row.TokenDivisor);
+    if (!isEthereumAddress(token) || !/^\d+$/.test(quantity) || !Number.isInteger(divisor) || divisor < 0 || divisor > 36) return [];
+    return [{
+      TokenAddress: token,
+      TokenName: typeof row.TokenName === 'string' ? row.TokenName : 'Unknown token',
+      TokenSymbol: typeof row.TokenSymbol === 'string' ? row.TokenSymbol : 'TOKEN',
+      TokenQuantity: quantity,
+      TokenDivisor: String(divisor),
+    }];
+  });
+  return { status: '1', message: 'OK', result, source: 'routescan' };
+}
 
 export async function GET(request: NextRequest) {
   const input = new URL(request.url).searchParams;
@@ -43,7 +78,8 @@ export async function GET(request: NextRequest) {
   const cached = cache.get(cacheKey);
   if (cached && Date.now() - cached.timestamp < CACHE_MS) return NextResponse.json(cached.data);
   const isHistory = action === 'txlist' || action === 'tokentx';
-  if (!apiKey && !isHistory) {
+  const isTokenBalances = action === 'addresstokenbalance';
+  if (!apiKey && !isHistory && !isTokenBalances) {
     return NextResponse.json({ error: 'This explorer lookup is not configured.', code: 'PROVIDER_NOT_CONFIGURED' }, { status: 503 });
   }
   let task = inflight.get(cacheKey);
@@ -64,6 +100,7 @@ export async function GET(request: NextRequest) {
         } catch { /* Continue to the public history provider without logging secrets. */ }
       }
       if (isHistory) return fetchPublicHistory(params);
+      if (isTokenBalances) return fetchRoutescanTokenBalances(params);
       throw new Error('Explorer lookup unavailable');
     })();
     inflight.set(cacheKey, task);

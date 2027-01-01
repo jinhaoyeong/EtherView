@@ -143,6 +143,7 @@ test('Explorer proxy rejects parameter injection and other chains before contact
   assert.equal((await GET(make(`module=account&action=balance&address=${address}&chainid=56`))).status, 400);
   assert.equal((await GET(make(`module=account&action=balance&address=${encodeURIComponent(address + '&apikey=bad')}`))).status, 400);
   assert.equal((await GET(make(`module=account&action=tokentx&address=${address}&offset=1000000`))).status, 400);
+  assert.equal((await GET(make(`module=account&action=addresstokenbalance&address=${address}&page=0&offset=1000`))).status, 400);
   assert.equal(calls, 0);
 });
 

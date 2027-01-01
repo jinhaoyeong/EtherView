@@ -37,7 +37,7 @@ export interface ExplorerHistoryResponse {
   status: '1';
   message: 'OK';
   result: ExplorerHistoryRecord[];
-  source: 'blockscout';
+  source: 'blockscout' | 'routescan';
   partial: boolean;
   limit: number;
 }
@@ -232,9 +232,56 @@ export async function fetchPublicHistory(params: URLSearchParams): Promise<Explo
     try { await snapshot.inflight; }
     catch { failedAfterPartial = true; break; }
   }
-  if (snapshot.records.length === 0 && failedAfterPartial) throw new Error('Public history provider unavailable');
+  if (snapshot.records.length === 0 && failedAfterPartial) {
+    const fallback = await fetchRoutescanHistory(params);
+    if (fallback) return fallback;
+    throw new Error('Public history provider unavailable');
+  }
   const minBlock = params.get('startblock');
   const maxBlock = params.get('endblock');
   const filtered = snapshot.records.filter(record => (!minBlock || Number(record.blockNumber) >= Number(minBlock)) && (!maxBlock || Number(record.blockNumber) <= Number(maxBlock)));
   return { status: '1', message: 'OK', result: filtered.slice(start, page * offset), source: 'blockscout', partial: failedAfterPartial || snapshot.truncated, limit: MAX_RECORDS };
+}
+
+let routescanRetryAt = 0;
+
+async function fetchRoutescanHistory(params: URLSearchParams): Promise<ExplorerHistoryResponse | null> {
+  if (Date.now() < routescanRetryAt) return null;
+  const address = params.get('address');
+  const action = params.get('action');
+  if (!isEthereumAddress(address) || (action !== 'txlist' && action !== 'tokentx')) return null;
+  const url = new URL('https://api.routescan.io/v2/network/mainnet/evm/1/etherscan/api');
+  url.searchParams.set('module', 'account');
+  url.searchParams.set('action', action);
+  url.searchParams.set('address', address.toLowerCase());
+  url.searchParams.set('page', params.get('page') || '1');
+  url.searchParams.set('offset', params.get('offset') || '50');
+  url.searchParams.set('sort', 'desc');
+  const contract = params.get('contractaddress');
+  if (contract && isEthereumAddress(contract)) url.searchParams.set('contractaddress', contract.toLowerCase());
+  try {
+    const response = await fetch(url, {
+      headers: { Accept: 'application/json', 'User-Agent': 'EtherView/1.0' },
+      signal: AbortSignal.timeout(PAGE_TIMEOUT_MS),
+      cache: 'no-store',
+    });
+    if (!response.ok) {
+      routescanRetryAt = Date.now() + 5_000;
+      return null;
+    }
+    const body = asRecord(await response.json());
+    if (!body || body.status !== '1' || !Array.isArray(body.result)) {
+      routescanRetryAt = Date.now() + 5_000;
+      return null;
+    }
+    const result = body.result.flatMap(item => {
+      const record = asRecord(item);
+      if (!record || typeof record.hash !== 'string') return [];
+      return [record as unknown as ExplorerHistoryRecord];
+    });
+    return { status: '1', message: 'OK', result, source: 'routescan', partial: false, limit: MAX_RECORDS };
+  } catch {
+    routescanRetryAt = Date.now() + 5_000;
+    return null;
+  }
 }

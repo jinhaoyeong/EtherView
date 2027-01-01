@@ -156,10 +156,8 @@ async function loadPortfolio(
     const liquidity = Number(token.liquidityUSD);
     const quoteUnsupported =
       !isWhitelisted(contract) &&
-      Number.isFinite(liquidity) &&
-      liquidity > 0 &&
-      Number.isFinite(balance * price) &&
-      balance * price > liquidity * 20;
+      (!(Number.isFinite(liquidity) && liquidity > 0) ||
+        (Number.isFinite(balance * price) && balance * price > liquidity * 0.5));
     const hasPrice =
       Number.isFinite(price) &&
       price > 0 &&
@@ -270,12 +268,25 @@ export function EnhancedOverview({ walletAddress }: { walletAddress: string }) {
   const [filter, setFilter] = useState("all");
   const [selected, setSelected] = useState<Token | null>(null);
   const forceRefresh = useRef(false);
+  const lastPortfolio = useRef<Portfolio | null>(null);
   const query = useQuery({
     queryKey: ["portfolio", walletAddress.toLowerCase()],
-    queryFn: ({ signal }) => {
+    queryFn: async ({ signal }) => {
       const refresh = forceRefresh.current;
       forceRefresh.current = false;
-      return loadPortfolio(walletAddress, signal, refresh);
+      const previous = lastPortfolio.current;
+      const next = await loadPortfolio(walletAddress, signal, refresh);
+      const tokenCount = next.tokens.filter(
+        (token) => token.address !== nativeAddress,
+      ).length;
+      const previousTokens =
+        previous?.tokens.filter((token) => token.address !== nativeAddress)
+          .length ?? 0;
+      if (refresh && previousTokens > 0 && tokenCount === 0) {
+        throw new Error("Refresh returned no token holdings");
+      }
+      lastPortfolio.current = next;
+      return next;
     },
     staleTime: 120_000,
     retry: false,

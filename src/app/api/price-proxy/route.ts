@@ -106,6 +106,32 @@ async function fetchFromCMC(addresses: string[]): Promise<Record<string, { usd: 
 }
 
 // Helper function to fetch from Dexscreener using new provider
+async function fetchFromLlama(addresses: string[]): Promise<Record<string, { usd: number; source: string; confidence: number }>> {
+  const result: Record<string, { usd: number; source: string; confidence: number }> = {}
+  if (addresses.length === 0) return result
+  const coins = addresses.map(address => `ethereum:${address.toLowerCase()}`).join(',')
+  const response = await fetch(`https://coins.llama.fi/prices/current/${coins}`, {
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(8000),
+    cache: 'no-store',
+  })
+  if (!response.ok) throw new Error('Llama price provider unavailable')
+  const body = await response.json() as { coins?: Record<string, { price?: unknown; confidence?: unknown }> }
+  for (const address of addresses) {
+    const quote = body.coins?.[`ethereum:${address.toLowerCase()}`]
+    const usd = Number(quote?.price)
+    if (Number.isFinite(usd) && usd > 0) {
+      const confidence = Number(quote?.confidence)
+      result[address.toLowerCase()] = {
+        usd,
+        source: 'llama',
+        confidence: Number.isFinite(confidence) && confidence > 0 ? confidence : 0.7,
+      }
+    }
+  }
+  return result
+}
+
 async function fetchFromBlockscout(addresses: string[]): Promise<Record<string, { usd: number; source: string; confidence: number }>> {
   const result: Record<string, { usd: number; source: string; confidence: number }> = {}
   const apiKey = process.env.BLOCKSCOUT_API_KEY || ''
@@ -247,6 +273,7 @@ export async function GET(req: NextRequest) {
       // Provider rotation strategy with adaptive cooldowns
       let dexAttempted = false
       const providerOrder = [
+        { name: 'llama', fn: () => fetchFromLlama(fresh) },
         { name: 'coingecko', fn: () => coingeckoTokenBatch(fresh) },
         { name: 'cmc', fn: () => fetchFromCMC(fresh) },
         { name: 'dexscreener', fn: () => fetchFromDexscreener(fresh) }
@@ -280,19 +307,22 @@ export async function GET(req: NextRequest) {
             const existing = result[key]
             const newConfidence = data.confidence || 0.7
 
+            const liquidityUsd = 'liquidityUsd' in data && typeof data.liquidityUsd === 'number' ? data.liquidityUsd : undefined
             if (!existing || (newConfidence > (existing.confidence || 0.7))) {
               result[key] = {
                 usd: data.usd,
                 source: data.source,
                 confidence: newConfidence,
-                liquidityUsd: 'liquidityUsd' in data && typeof data.liquidityUsd === 'number' ? data.liquidityUsd : undefined
+                liquidityUsd: liquidityUsd ?? existing?.liquidityUsd
               }
+            } else if (existing && liquidityUsd && !(existing.liquidityUsd && existing.liquidityUsd > 0)) {
+              existing.liquidityUsd = liquidityUsd
             }
           })
 
-          // If we got most prices, break early
+          // Keep going after a price-only provider so Dexscreener can attach pool liquidity.
       const coverage = Object.keys(result).length / addresses.length
-      if (coverage >= 0.6) {
+      if (coverage >= 0.6 && provider.name === 'dexscreener') {
         console.log(`✅ ${provider.name} provided ${coverage * 100}% coverage`)
         break
       }

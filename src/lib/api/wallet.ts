@@ -710,7 +710,7 @@ export class WalletAPI {
             : (priceCache.getPriceInfo(symbol, addressLower)?.liquidityUSD || 0);
           const verified = !!t.verified || !!ETHEREUM_TOKEN_WHITELIST[addressLower];
           const rawValue = priceUSD * balanceNum;
-          const quoteUnsupported = !verified && liquidityUSD > 0 && Number.isFinite(rawValue) && rawValue > liquidityUSD * 20;
+          const quoteUnsupported = !verified && (!(liquidityUSD > 0) || (Number.isFinite(rawValue) && rawValue > liquidityUSD * 0.5));
           const usablePrice = quoteUnsupported ? 0 : priceUSD;
           const valueUSD = usablePrice * balanceNum;
           const chain = (t.chain || 'eth').toLowerCase();

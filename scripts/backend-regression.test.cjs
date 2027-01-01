@@ -403,11 +403,11 @@ test('Malformed and unavailable public provider responses are not cached as empt
   // A short shared outage cooldown avoids repeated provider calls, but never
   // represents unavailable data as an empty successful history.
   assert.equal((await GET(new Request(url))).status, 503);
-  assert.equal(calls, 1);
+  assert.equal(calls, 2);
   const now = Date.now();
   t.mock.method(Date, 'now', () => now + 5_001);
   assert.equal((await GET(new Request(url))).status, 200);
-  assert.equal(calls, 2);
+  assert.equal(calls, 3);
 });
 
 
@@ -791,6 +791,28 @@ test('A public Etherscan environment name is not used as the server key', async 
   assert.equal(JSON.stringify(await response.json()).includes('public-key-must-not-be-used'), false);
 });
 
+test('History falls back to Routescan when Blockscout returns HTTP 402', async t => {
+  const previous = process.env.BLOCKSCOUT_API_KEY;
+  process.env.BLOCKSCOUT_API_KEY = 'blockscout-key-never-returned';
+  t.after(() => { if (previous === undefined) delete process.env.BLOCKSCOUT_API_KEY; else process.env.BLOCKSCOUT_API_KEY = previous; });
+  const hosts = [];
+  t.mock.method(globalThis, 'fetch', async (input, options) => {
+    const url = new URL(input);
+    hosts.push(url.hostname);
+    if (url.hostname === 'api.blockscout.com') return { ok: false, status: 402, json: async () => ({}) };
+    assert.equal(url.hostname, 'api.routescan.io');
+    assert.equal(url.searchParams.has('apikey'), false);
+    assert.equal(options.headers.Authorization, undefined);
+    return { ok: true, json: async () => ({ status: '1', message: 'OK', result: [{ hash: '0x' + 'ab'.repeat(32), blockNumber: '1', timeStamp: '1', from: address, to: usdc, value: '1', contractAddress: usdc, tokenSymbol: 'USDC', tokenDecimal: '6' }] }) };
+  });
+  const { fetchPublicHistory } = loadSource('src/lib/api/public-history.ts');
+  const result = await fetchPublicHistory(new URLSearchParams({ action: 'tokentx', address, page: '1', offset: '10', sort: 'desc' }));
+  assert.deepEqual(hosts, ['api.blockscout.com', 'api.routescan.io']);
+  assert.equal(result.source, 'routescan');
+  assert.equal(result.result[0].contractAddress, usdc);
+  assert.equal(JSON.stringify(result).includes('blockscout-key-never-returned'), false);
+});
+
 test('Server history uses the Blockscout key without putting it in the URL', async t => {
   const previous = process.env.BLOCKSCOUT_API_KEY;
   process.env.BLOCKSCOUT_API_KEY = 'blockscout-key-never-returned';
@@ -920,7 +942,7 @@ test('Portfolio discovery waits for token history instead of painting a partial 
   assert.match(source, /const maxPages = 12/);
   assert.match(source, /const batchSize = 1/);
   assert.match(source, /complete: !historyTimedOut/);
-  assert.match(source, /rawValue > liquidityUSD \* 20/);
+  assert.match(source, /rawValue > liquidityUSD \* 0\.5/);
 });
 
 test('Listing-price cache writes keep an existing DEX liquidity reading', () => {

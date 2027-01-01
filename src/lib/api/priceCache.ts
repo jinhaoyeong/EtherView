@@ -42,6 +42,7 @@ export class PriceCache {
     'coinbase': 2 * 60 * 1000,   // 2 minutes for Coinbase
     'cryptocompare': 2 * 60 * 1000, // 2 minutes for CryptoCompare
     'listing': 5 * 60 * 1000,     // 5 minutes for listing-provider quotes
+    'llama': 5 * 60 * 1000,       // 5 minutes for DefiLlama quotes
     'fixed': 60 * 60 * 1000       // 1 hour for fixed prices (stablecoins)
   };
 

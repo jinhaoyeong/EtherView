@@ -361,7 +361,7 @@ export class WalletAPI {
                 return res.json();
               };
               const p = readPage()
-                .then(async data => data || (await new Promise(resolve => setTimeout(resolve, 600)).then(readPage)))
+                .then(async data => data || (await new Promise(resolve => setTimeout(resolve, 1600)).then(readPage)))
                 .then(data => {
                   if (!data || data.status !== '1' || !Array.isArray(data.result)) return -1;
                   allTransactions = allTransactions.concat(data.result);

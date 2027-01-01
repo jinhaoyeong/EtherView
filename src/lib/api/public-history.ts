@@ -322,7 +322,7 @@ export async function fetchPublicHistory(params: URLSearchParams): Promise<Explo
     catch { failedAfterPartial = true; break; }
   }
   if (snapshot.records.length === 0 && failedAfterPartial) {
-    const fallback = await fetchRoutescanHistory(params) || await fetchRpcTransferHistory(params);
+    const fallback = await fetchRoutescanHistory(params) || (page === 1 ? await fetchRpcTransferHistory(params) : null);
     if (fallback) return fallback;
     throw new Error('Public history provider unavailable');
   }
@@ -349,20 +349,17 @@ async function fetchRoutescanHistory(params: URLSearchParams): Promise<ExplorerH
   const contract = params.get('contractaddress');
   if (contract && isEthereumAddress(contract)) url.searchParams.set('contractaddress', contract.toLowerCase());
   try {
-    let response = await fetch(url, {
-      headers: { Accept: 'application/json', 'User-Agent': 'EtherView/1.0' },
-      signal: AbortSignal.timeout(PAGE_TIMEOUT_MS),
-      cache: 'no-store',
-    });
-    if (response.status === 429) {
-      await new Promise(resolve => setTimeout(resolve, 1200));
+    let response: Response | null = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
       response = await fetch(url, {
         headers: { Accept: 'application/json', 'User-Agent': 'EtherView/1.0' },
         signal: AbortSignal.timeout(PAGE_TIMEOUT_MS),
         cache: 'no-store',
       });
+      if (response.ok || (response.status !== 429 && response.status < 500)) break;
+      if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 800 * (attempt + 1)));
     }
-    if (!response.ok) {
+    if (!response || !response.ok) {
       routescanRetryAt = Date.now() + 5_000;
       return null;
     }
@@ -378,7 +375,6 @@ async function fetchRoutescanHistory(params: URLSearchParams): Promise<ExplorerH
     });
     return { status: '1', message: 'OK', result, source: 'routescan', partial: false, limit: MAX_RECORDS };
   } catch {
-    routescanRetryAt = Date.now() + 5_000;
     return null;
   }
 }

@@ -361,6 +361,22 @@ export async function GET(req: NextRequest) {
         }
       }
 
+      const needsLiquidity = fresh.filter(a => {
+        const quote = result[a.toLowerCase()]
+        return quote && quote.usd > 0 && !(typeof quote.liquidityUsd === 'number' && quote.liquidityUsd > 0) && !WHITELIST_MAINNET[a.toLowerCase()]
+      })
+      if (needsLiquidity.length > 0 && Date.now() - budgetStart < BUDGET_MS) {
+        try {
+          const dexPrices = await dexscreenerProvider.getBatchTokenPrices(needsLiquidity)
+          dexPrices.forEach((priceInfo, address) => {
+            const quote = result[address.toLowerCase()]
+            if (quote && priceInfo.liquidityUsd && priceInfo.liquidityUsd > 0) quote.liquidityUsd = priceInfo.liquidityUsd
+          })
+        } catch {
+          // A missing liquidity reading leaves the unverified quote uncounted.
+        }
+      }
+
       const dexMissing = fresh.filter(a => !result[a.toLowerCase()])
       if (dexMissing.length > 0 && Date.now() - budgetStart < BUDGET_MS) {
         const blockscoutPrices = await fetchFromBlockscout(dexMissing)

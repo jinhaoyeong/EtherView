@@ -538,6 +538,7 @@ export class WalletAPI {
     const origin = typeof window !== 'undefined' ? window.location.origin : WalletAPI.getBaseURL();
     const discovered: Array<{ address: string; symbol: string; name: string; decimals: number }> = [];
     const seen = new Set<string>();
+    const held: any[] = [];
     // Prefer 1000-row pages. If the Worker rejects a later page, retry once and then continue in pages of 100.
     let offset = 1000;
     for (let page = 1; page <= 80; page++) {
@@ -577,13 +578,14 @@ export class WalletAPI {
           decimals: wl?.decimals ?? normalizeTokenDecimals(row.TokenDivisor),
         });
       }
-      if (page === 1 && discovered.length > 0) {
-        const first = await this.balancesForContracts(address, discovered);
-        if (first.length > 0) onHoldings?.(first);
+      const confirmed = await this.balancesForContracts(address, discovered.filter(token => !held.some(item => item.address === token.address)));
+      for (const token of confirmed) {
+        if (!held.some(item => item.address === token.address)) held.push(token);
       }
+      if (held.length > 0) onHoldings?.(held);
       if (rows.length < offset) break;
     }
-    return this.balancesForContracts(address, discovered);
+    return held;
   }
 
   private static async balancesForContracts(address: string, contracts: Array<{ address: string; symbol: string; name: string; decimals: number }>): Promise<any[]> {
@@ -697,8 +699,12 @@ export class WalletAPI {
           if (!onProgress || !Array.isArray(tokens) || tokens.length === 0) return;
           onProgress(tokens);
         };
+        let partialBalances: any[] = [];
         const fastP = this.getAllTokens(address, emitHoldings);
-        const balanceListP = this.getCurrentTokenBalances(address, emitHoldings);
+        const balanceListP = this.getCurrentTokenBalances(address, (tokens) => {
+          partialBalances = tokens;
+          emitHoldings(tokens);
+        });
         const zapperP = this.getAllTokensZapper(address);
         const covalentP = this.getAllTokensCovalent(address);
 
@@ -731,6 +737,7 @@ export class WalletAPI {
             addAll(r.value);
           }
         });
+        if (partialBalances.length > 0) addAll(partialBalances);
 
         if (!gotAny) {
           const fallback = await withTimeout(fastP, 10000);
@@ -742,12 +749,13 @@ export class WalletAPI {
         this.rememberListingPrices(Array.from(merged.values()));
         const balanceOrder = new Map<string, number>();
         const balanceResult = initialResults[5];
-        if (balanceResult.status === 'fulfilled' && Array.isArray(balanceResult.value)) {
-          balanceResult.value.forEach((token: any, index: number) => {
-            const addr = typeof token?.address === 'string' ? token.address.toLowerCase() : '';
-            if (addr && !balanceOrder.has(addr)) balanceOrder.set(addr, index);
-          });
-        }
+        const balanceTokens = balanceResult.status === 'fulfilled' && Array.isArray(balanceResult.value)
+          ? balanceResult.value
+          : partialBalances;
+        balanceTokens.forEach((token: any, index: number) => {
+          const addr = typeof token?.address === 'string' ? token.address.toLowerCase() : '';
+          if (addr && !balanceOrder.has(addr)) balanceOrder.set(addr, index);
+        });
         const needPricingAddrs = Array.from(merged.values())
           .filter((t: any) => !(typeof t.priceUSD === 'number' && Number.isFinite(t.priceUSD) && t.priceUSD > 0))
           .sort((a: any, b: any) => {

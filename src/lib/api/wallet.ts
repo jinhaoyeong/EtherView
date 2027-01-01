@@ -646,7 +646,7 @@ export class WalletAPI {
         const initialResults = await Promise.allSettled([
           withTimeout(debankP, 12000),
           withTimeout(ethplorerP, 12000),
-          withTimeout(fastP, 55000),
+          withTimeout(fastP, 100000),
           withTimeout(zapperP, 12000),
           withTimeout(covalentP, 12000)
         ]);

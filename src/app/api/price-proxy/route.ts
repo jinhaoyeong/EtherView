@@ -106,6 +106,39 @@ async function fetchFromCMC(addresses: string[]): Promise<Record<string, { usd: 
 }
 
 // Helper function to fetch from Dexscreener using new provider
+async function fetchFromBlockscout(addresses: string[]): Promise<Record<string, { usd: number; source: string; confidence: number }>> {
+  const result: Record<string, { usd: number; source: string; confidence: number }> = {}
+  const apiKey = process.env.BLOCKSCOUT_API_KEY || ''
+  if (!apiKey || addresses.length === 0) return result
+  let index = 0
+  const workers = Array.from({ length: Math.min(3, addresses.length) }, async () => {
+    while (index < addresses.length) {
+      const address = addresses[index++]
+      try {
+        const response = await fetch(`https://api.blockscout.com/1/api/v2/tokens/${address}`, {
+          headers: {
+            Accept: 'application/json',
+            'User-Agent': 'EtherView/1.0',
+            Authorization: `Bearer ${apiKey}`,
+          },
+          signal: AbortSignal.timeout(8000),
+          cache: 'no-store',
+        })
+        if (!response.ok) continue
+        const body = await response.json() as { exchange_rate?: unknown }
+        const usd = Number(body?.exchange_rate)
+        if (Number.isFinite(usd) && usd > 0) {
+          result[address.toLowerCase()] = { usd, source: 'blockscout', confidence: 0.65 }
+        }
+      } catch {
+        // A stalled token lookup leaves that address unpriced.
+      }
+    }
+  })
+  await Promise.all(workers)
+  return result
+}
+
 async function fetchFromDexscreener(addresses: string[]): Promise<Record<string, { usd: number; source: string; confidence: number; liquidityUsd?: number }>> {
   const result: Record<string, { usd: number; source: string; confidence: number; liquidityUsd?: number }> = {}
 
@@ -177,7 +210,7 @@ export async function GET(req: NextRequest) {
     }
     if (type === 'token') {
       const budgetStart = Date.now()
-      const BUDGET_MS = 12000
+      const BUDGET_MS = 18000
       const addressesParam = url.searchParams.get('addresses') || ''
       const addresses = Array.from(new Set(addressesParam.split(',').map(s => s.trim().toLowerCase()).filter(Boolean)))
       if (addresses.length > 100 || addresses.some(a => !isEthereumAddress(a))) return NextResponse.json({ error: 'Invalid Ethereum addresses or more than 100 addresses' }, { status: 400 })
@@ -298,6 +331,14 @@ export async function GET(req: NextRequest) {
         }
       }
 
+      const dexMissing = fresh.filter(a => !result[a.toLowerCase()])
+      if (dexMissing.length > 0 && Date.now() - budgetStart < BUDGET_MS) {
+        const blockscoutPrices = await fetchFromBlockscout(dexMissing)
+        Object.entries(blockscoutPrices).forEach(([addr, data]) => {
+          if (!result[addr]) result[addr] = data
+        })
+      }
+
       // Final fallback - symbol-based pricing for whitelist tokens
       const stillMissing = fresh.filter(a => {
         const key = a.toLowerCase()
@@ -373,7 +414,7 @@ export async function GET(req: NextRequest) {
             liquidityUsd: r.liquidityUsd
           })
           tokenMissUntil.delete(key)
-        } else {
+        } else if (!dexscreenerProvider.isBlocked()) {
           if (tokenMissUntil.size >= 1000) tokenMissUntil.delete(tokenMissUntil.keys().next().value!)
           tokenMissUntil.set(key, Date.now() + 30_000)
         }

@@ -93,7 +93,7 @@ class DexscreenerProvider {
   private inflight = new Map<string, Promise<TokenPriceInfo | null>>();
   private batchInflight = new Map<string, Promise<Map<string, TokenPriceInfo>>>();
   private readonly MAX_REQUESTS_PER_MINUTE = 60;
-  private readonly TOKEN_BATCH_SIZE = 30;
+  private readonly TOKEN_BATCH_SIZE = 10;
   private requestCount = 0;
   private lastRequestReset = Date.now();
   private blockedUntil = 0;
@@ -316,7 +316,7 @@ class DexscreenerProvider {
   private async fetchTokenBatch(addresses: string[]): Promise<DexPair[] | null> {
     const ok = await this.checkRateLimit();
     if (!ok) return null;
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 3; attempt++) {
       this.requestCount++;
       const response = await fetch(
         `${this.TOKENS_URL}/${addresses.join(',')}`,
@@ -329,17 +329,17 @@ class DexscreenerProvider {
           signal: AbortSignal.timeout(8000)
         }
       );
-      if (response.status === 429 && attempt === 0) {
-        await new Promise(resolve => setTimeout(resolve, 1200));
+      if (response.status === 429 && attempt < 2) {
+        await new Promise(resolve => setTimeout(resolve, 1500 * (attempt + 1)));
         continue;
       }
       if (!response.ok) {
-        if (response.status === 429) this.blockedUntil = Date.now() + 20_000;
+        if (response.status === 429) this.blockedUntil = Date.now() + 8_000;
         return null;
       }
       return this.pairsFromPayload(await response.json());
     }
-    this.blockedUntil = Date.now() + 20_000;
+    this.blockedUntil = Date.now() + 8_000;
     return null;
   }
 

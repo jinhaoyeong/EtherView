@@ -822,6 +822,29 @@ test('Ethplorer proxy retries a rate limit and does not treat it as an empty wal
   assert.equal(calls, 2);
 });
 
+test('Token pricing falls back to the Blockscout exchange rate when Dexscreener is rate limited', async t => {
+  const previous = process.env.BLOCKSCOUT_API_KEY;
+  process.env.BLOCKSCOUT_API_KEY = 'blockscout-key-never-returned';
+  t.after(() => { if (previous === undefined) delete process.env.BLOCKSCOUT_API_KEY; else process.env.BLOCKSCOUT_API_KEY = previous; });
+  t.mock.method(globalThis, 'fetch', async (input, options) => {
+    const url = new URL(String(input));
+    if (url.hostname === 'api.dexscreener.com') return { ok: false, status: 429, json: async () => ({}) };
+    if (url.hostname === 'api.blockscout.com') {
+      assert.equal(options.headers.Authorization, 'Bearer blockscout-key-never-returned');
+      assert.equal(url.searchParams.has('apikey'), false);
+      return { ok: true, json: async () => ({ exchange_rate: '2.5' }) };
+    }
+    return { ok: false, status: 503, json: async () => ({}) };
+  });
+  const { GET } = loadSource('src/app/api/price-proxy/route.ts');
+  const response = await GET(new Request(`http://localhost/api/price-proxy?type=token&addresses=${usdc}`));
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body[usdc].usd, 2.5);
+  assert.equal(body[usdc].source, 'blockscout');
+  assert.equal(JSON.stringify(body).includes('blockscout-key-never-returned'), false);
+});
+
 test('Multicall uses the canonical mainnet Multicall2 contract', () => {
   const { MULTICALL_ADDRESS } = loadSource('src/lib/eth/multicall.ts');
   assert.equal(MULTICALL_ADDRESS.toLowerCase(), '0x5ba1e12693dc8f9c48aad8770482f4739beed696');
@@ -892,9 +915,10 @@ test('Dexscreener batch pricing uses the tokens endpoint and keeps Ethereum base
 
 test('Portfolio discovery waits for token history instead of painting a partial Ethplorer list', () => {
   const source = fs.readFileSync(path.join(root, 'src/lib/api/wallet.ts'), 'utf8');
-  assert.match(source, /AbortSignal\.timeout\(20000\)/);
-  assert.match(source, /withTimeout\(fastP, 35000\)/);
-  assert.match(source, /const maxPages = 10/);
+  assert.match(source, /AbortSignal\.timeout\(45000\)/);
+  assert.match(source, /withTimeout\(fastP, 55000\)/);
+  assert.match(source, /const maxPages = 12/);
+  assert.match(source, /const batchSize = 1/);
   assert.match(source, /complete: !historyTimedOut/);
   assert.match(source, /rawValue > liquidityUSD \* 20/);
 });

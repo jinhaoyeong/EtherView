@@ -338,9 +338,11 @@ export class WalletAPI {
 
       try {
         const offset = 100;
-        const maxPages = 10;
-        const maxRecords = 1000;
-        const batchSize = 3;
+        const maxPages = 12;
+        const maxRecords = 1200;
+        // One history page at a time. Parallel pages share one Blockscout cursor
+        // and the Worker gets HTTP 429 when those reads overlap.
+        const batchSize = 1;
         const loadHistory = async () => {
           allTransactions = [];
           let failedPages = 0;
@@ -353,13 +355,13 @@ export class WalletAPI {
               const url = typeof window === 'undefined'
                 ? this.buildProxyUrl({ chainid: '1', module: 'account', action: 'tokentx', address, page: String(page), offset: String(offset), sort: 'desc' })
                 : `${window.location.origin}/api/etherscan-proxy?chainid=1&module=account&action=tokentx&address=${address}&page=${page}&offset=${offset}&sort=desc`;
-              const p = fetch(url, { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(20000) })
+              const p = fetch(url, { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(45000) })
                 .then(res => res.ok ? res.json() : null)
                 .then(data => {
                   if (!data || data.status !== '1' || !Array.isArray(data.result)) return -1;
                   allTransactions = allTransactions.concat(data.result);
-                  // A partial history page is not the end of the wallet's transfers.
-                  if (data.partial && data.result.length < offset) return -1;
+                  // A partial or empty page is not the end while history is truncated.
+                  if (data.partial) return data.result.length >= offset ? data.result.length : offset;
                   return data.result.length;
                 })
                 .catch(() => -1);
@@ -639,7 +641,7 @@ export class WalletAPI {
         const initialResults = await Promise.allSettled([
           withTimeout(debankP, 12000),
           withTimeout(ethplorerP, 12000),
-          withTimeout(fastP, 35000),
+          withTimeout(fastP, 55000),
           withTimeout(zapperP, 12000),
           withTimeout(covalentP, 12000)
         ]);

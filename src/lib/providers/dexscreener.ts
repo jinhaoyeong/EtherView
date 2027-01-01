@@ -323,7 +323,8 @@ class DexscreenerProvider {
         {
           method: 'GET',
           headers: {
-            'Accept': 'application/json'
+            'Accept': 'application/json',
+            'User-Agent': 'EtherView/1.0'
           },
           signal: AbortSignal.timeout(8000)
         }

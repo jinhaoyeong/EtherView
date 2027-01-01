@@ -619,7 +619,28 @@ export class WalletAPI {
 
         const debankP = this.getAllTokensDebank(address);
         const ethplorerP = this.getAllTokensEthplorer(address);
-        const fastP = this.getAllTokens(address, onProgress);
+        const emitHoldings = (tokens: any[]) => {
+          if (!onProgress || !Array.isArray(tokens) || tokens.length === 0) return;
+          const addresses = tokens
+            .map((token: any) => (typeof token.address === 'string' ? token.address.toLowerCase() : ''))
+            .filter(Boolean);
+          void priceCache.fetchTokenPricesByAddress(addresses).then(() => {
+            onProgress(tokens.map((token: any) => {
+              const addressLower = typeof token.address === 'string' ? token.address.toLowerCase() : '';
+              const cached = priceCache.getPriceInfo(token.symbol, addressLower);
+              const priceUSD = cached && cached.priceUSD > 0 ? cached.priceUSD : (typeof token.priceUSD === 'number' ? token.priceUSD : 0);
+              const balanceNum = parseFloat((token.balance || '0').toString()) || 0;
+              return {
+                ...token,
+                priceUSD,
+                valueUSD: priceUSD * balanceNum,
+                liquidityUSD: cached?.liquidityUSD || token.liquidityUSD,
+                hasNoPriceData: !(priceUSD > 0),
+              };
+            }));
+          }).catch(() => onProgress(tokens));
+        };
+        const fastP = this.getAllTokens(address, emitHoldings);
         const zapperP = this.getAllTokensZapper(address);
         const covalentP = this.getAllTokensCovalent(address);
 

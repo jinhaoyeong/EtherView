@@ -220,7 +220,7 @@ async function loadPortfolio(
   let raw: unknown[] = [];
   const publish = () => {
     if (!onProgress) return;
-    if (nativeBalance === null && raw.length === 0) return;
+    if (raw.length === 0) return;
     try {
       onProgress(assemblePortfolio(raw, nativeBalance, nativePrice));
     } catch {}

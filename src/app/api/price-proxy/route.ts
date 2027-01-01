@@ -188,6 +188,35 @@ async function fillUniswapLiquidity(addresses: string[], ethUsd: number): Promis
   return liquidity
 }
 
+async function fillUniswapV3Liquidity(addresses: string[], ethUsd: number, deadline: number): Promise<Record<string, number>> {
+  const liquidity: Record<string, number> = {}
+  if (!(ethUsd > 0) || addresses.length === 0) return liquidity
+  const factory = '0x1f98431c8ad98523631ae4a59f267346ea31f984'
+  const weth = '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2'
+  const fees = [500, 3000, 10000]
+  let index = 0
+  const workers = Array.from({ length: Math.min(3, addresses.length) }, async () => {
+    while (index < addresses.length && Date.now() < deadline) {
+      const address = addresses[index++]
+      const token = address.toLowerCase().slice(2).padStart(64, '0')
+      let best = 0
+      for (const fee of fees) {
+        const poolWord = await rpcEthCall(factory, `0x1698ee82${token}${weth.slice(2).padStart(64, '0')}${fee.toString(16).padStart(64, '0')}`)
+        const pool = poolWord ? `0x${poolWord.slice(-40)}` : ''
+        if (!/^0x[0-9a-f]{40}$/.test(pool) || pool === '0x0000000000000000000000000000000000000000') continue
+        const balanceWord = await rpcEthCall(weth, `0x70a08231${pool.slice(2).padStart(64, '0')}`)
+        if (!balanceWord) continue
+        const wethBalance = Number(BigInt(balanceWord)) / 1e18
+        const liquidityUsd = 2 * wethBalance * ethUsd
+        if (Number.isFinite(liquidityUsd) && liquidityUsd > best) best = liquidityUsd
+      }
+      if (best > 0) liquidity[address.toLowerCase()] = best
+    }
+  })
+  await Promise.all(workers)
+  return liquidity
+}
+
 async function fetchFromLlama(addresses: string[]): Promise<Record<string, { usd: number; source: string; confidence: number }>> {
   const result: Record<string, { usd: number; source: string; confidence: number }> = {}
   if (addresses.length === 0) return result
@@ -467,6 +496,17 @@ export async function GET(req: NextRequest) {
         const ethUsd = ethQuote && ethQuote.usd > 0 ? ethQuote.usd : 0
         const rpcLiquidity = await fillUniswapLiquidity(stillNeedsLiquidity, ethUsd || 1600)
         for (const [address, liquidityUsd] of Object.entries(rpcLiquidity)) {
+          if (result[address]) result[address].liquidityUsd = liquidityUsd
+        }
+      }
+      const missingV3 = addresses.filter(a => {
+        const quote = result[a.toLowerCase()]
+        return quote && quote.usd > 0 && !(typeof quote.liquidityUsd === 'number' && quote.liquidityUsd > 0) && !WHITELIST_MAINNET[a.toLowerCase()]
+      })
+      if (missingV3.length > 0 && Date.now() - budgetStart < BUDGET_MS) {
+        const ethUsd = ethQuote && ethQuote.usd > 0 ? ethQuote.usd : 0
+        const v3Liquidity = await fillUniswapV3Liquidity(missingV3, ethUsd || 1600, budgetStart + BUDGET_MS)
+        for (const [address, liquidityUsd] of Object.entries(v3Liquidity)) {
           if (result[address]) result[address].liquidityUsd = liquidityUsd
         }
       }

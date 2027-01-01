@@ -414,7 +414,7 @@ export class PriceCache {
     if (missing.length === 0) return result;
 
     const chunks: string[][] = [];
-    const batchSize = 40;
+    const batchSize = 80;
     for (let i = 0; i < missing.length; i += batchSize) {
       chunks.push(missing.slice(i, i + batchSize));
     }
@@ -423,10 +423,11 @@ export class PriceCache {
     const BUDGET_MS = 25000;
     for (const chunk of chunks) {
       for (let attempt = 0; attempt < 2; attempt++) {
-        let priced = 0;
+        let failed = false;
         try {
           const origin = typeof window !== 'undefined' ? window.location.origin : (process.env.NEXTAUTH_URL || `http://localhost:${process.env.PORT || 3000}`);
           const res = await fetch(`${origin}/api/price-proxy?type=token&addresses=${chunk.join(',')}`, { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(20000) })
+          if (!res.ok) failed = true;
           if (res.ok) {
             const data = await res.json()
             for (const addr of chunk) {
@@ -451,14 +452,16 @@ export class PriceCache {
                   }
                 )
                 result[addr.toLowerCase()] = p
-                priced++
               } else if (!(result[addr.toLowerCase()] > 0)) {
                 result[addr.toLowerCase()] = 0
               }
             }
           }
-        } catch {}
-        if (priced > 0 || attempt === 1 || Date.now() - start > BUDGET_MS) break;
+        } catch {
+          failed = true;
+        }
+        // A successful batch with no quotes is a finished lookup, not a retry.
+        if (!failed || attempt === 1 || Date.now() - start > BUDGET_MS) break;
         await new Promise(resolve => setTimeout(resolve, 800));
       }
       if (Date.now() - start > BUDGET_MS) {

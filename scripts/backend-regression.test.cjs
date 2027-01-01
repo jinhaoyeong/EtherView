@@ -941,7 +941,8 @@ test('Portfolio discovery waits for token history instead of painting a partial 
   assert.match(source, /withTimeout\(fastP, 160000\)/);
   assert.match(source, /const maxPages = 12/);
   assert.match(source, /const offset = 100/);
-  assert.match(source, /const batchSize = 1/);
+  assert.match(source, /const batchSize = 3/);
+  assert.match(source, /Pricing happens once in getPortfolioTokens/);
   assert.match(source, /complete: !historyTimedOut/);
   assert.match(source, /rawValue > liquidityUSD \* 0\.5/);
 });

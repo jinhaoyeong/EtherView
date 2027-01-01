@@ -325,7 +325,7 @@ export class WalletAPI {
   }
 
   // ⚡ OPTIMIZED: Fast token fetch with parallel processing and aggressive timeouts
-  static async getAllTokens(address: string): Promise<any[]> {
+  static async getAllTokens(address: string, onHoldings?: (tokens: any[]) => void): Promise<any[]> {
     console.log('⚡ FAST-TOKENS: Getting ALL tokens with optimized parallel processing...');
 
     try {
@@ -335,50 +335,94 @@ export class WalletAPI {
 
       console.log('⚡ FAST-TOKENS: Fetching token contracts...');
       let allTransactions: any[] = [];
+      const tokenContracts = new Map();
+      const heldTokens = new Map<string, any>();
 
       try {
         const offset = 100;
         const maxPages = 12;
         const maxRecords = 1200;
-        // One history page at a time. Parallel pages share one Blockscout cursor
-        // and the Worker gets HTTP 429 when those reads overlap.
-        const batchSize = 1;
+        // Three history pages at a time. A failed page is retried once on its own
+        // instead of repeating the whole burst, and two failed pages stop discovery.
+        const batchSize = 3;
+        const readHistoryPage = async (page: number) => {
+          const url = typeof window === 'undefined'
+            ? this.buildProxyUrl({ chainid: '1', module: 'account', action: 'tokentx', address, page: String(page), offset: String(offset), sort: 'desc' })
+            : `${window.location.origin}/api/etherscan-proxy?chainid=1&module=account&action=tokentx&address=${address}&page=${page}&offset=${offset}&sort=desc`;
+          const res = await fetch(url, { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(45000) });
+          if (!res.ok) return null;
+          return res.json();
+        };
+        const { batchBalanceOf } = await import('../eth/multicall');
+        const absorbNewContracts = async () => {
+          const fresh: Array<{ address: string; symbol: string; name: string; decimals: number }> = [];
+          for (const tx of allTransactions) {
+            if (!tx.contractAddress) continue;
+            const addr = String(tx.contractAddress).toLowerCase();
+            if (tokenContracts.has(addr)) continue;
+            const wl = ETHEREUM_TOKEN_WHITELIST[addr];
+            const token = {
+              address: tx.contractAddress,
+              symbol: wl ? wl.symbol : tx.tokenSymbol,
+              name: wl ? wl.name : tx.tokenName,
+              decimals: wl ? wl.decimals : normalizeTokenDecimals(tx.tokenDecimal),
+            };
+            tokenContracts.set(addr, token);
+            fresh.push(token);
+          }
+          if (fresh.length === 0) return;
+          const balanceMap = await batchBalanceOf(address, fresh.map(token => ({ address: token.address, decimals: token.decimals })));
+          for (const token of fresh) {
+            const balanceNum = parseFloat(balanceMap[token.address.toLowerCase()] || '0');
+            if (!Number.isFinite(balanceNum) || balanceNum <= 0) continue;
+            heldTokens.set(token.address.toLowerCase(), {
+              symbol: token.symbol,
+              name: token.name,
+              address: token.address,
+              decimals: token.decimals,
+              balance: balanceNum.toString(),
+              priceUSD: 0,
+              valueUSD: 0,
+              hasNoPriceData: true,
+              verified: !!ETHEREUM_TOKEN_WHITELIST[token.address.toLowerCase()],
+              dataSource: 'multicall',
+              lastUpdated: Date.now(),
+            });
+          }
+          // First paint uses the holdings found so far. Later pages append to the same list.
+          if (heldTokens.size > 0) onHoldings?.(Array.from(heldTokens.values()));
+        };
         const loadHistory = async () => {
           allTransactions = [];
+          tokenContracts.clear();
+          heldTokens.clear();
           let failedPages = 0;
           let attemptedPages = 0;
           for (let start = 1; start <= maxPages; start += batchSize) {
-            const end = Math.min(start + batchSize - 1, maxPages);
-            const batchPromises = [] as Promise<number>[];
-            for (let page = start; page <= end; page++) {
-              attemptedPages++;
-              const url = typeof window === 'undefined'
-                ? this.buildProxyUrl({ chainid: '1', module: 'account', action: 'tokentx', address, page: String(page), offset: String(offset), sort: 'desc' })
-                : `${window.location.origin}/api/etherscan-proxy?chainid=1&module=account&action=tokentx&address=${address}&page=${page}&offset=${offset}&sort=desc`;
-              const readPage = async () => {
-                const res = await fetch(url, { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(45000) });
-                if (!res.ok) return null;
-                return res.json();
-              };
-              const p = readPage()
-                .then(async data => data || (await new Promise(resolve => setTimeout(resolve, 1600)).then(readPage)))
-                .then(data => {
-                  if (!data || data.status !== '1' || !Array.isArray(data.result)) return -1;
-                  allTransactions = allTransactions.concat(data.result);
-                  // A partial or empty page is not the end while history is truncated.
-                  if (data.partial) return data.result.length >= offset ? data.result.length : offset;
-                  return data.result.length;
-                })
-                .catch(() => -1);
-              batchPromises.push(p);
-            }
-            const lengths = await Promise.all(batchPromises);
+            const pages = [];
+            for (let page = start; page <= Math.min(start + batchSize - 1, maxPages); page++) pages.push(page);
+            attemptedPages += pages.length;
+            const lengths = await Promise.all(pages.map(async (page) => {
+              try {
+                let data = await readHistoryPage(page);
+                if (!data) {
+                  await new Promise(resolve => setTimeout(resolve, 400));
+                  data = await readHistoryPage(page);
+                }
+                if (!data || data.status !== '1' || !Array.isArray(data.result)) return -1;
+                allTransactions = allTransactions.concat(data.result);
+                if (data.partial) return data.result.length >= offset ? data.result.length : offset;
+                return data.result.length;
+              } catch {
+                return -1;
+              }
+            }));
+            allTransactions = allTransactions.slice(0, maxRecords);
+            await absorbNewContracts();
             failedPages += lengths.filter(len => len < 0).length;
             const reachedEnd = lengths.some(len => len > -1 && len < offset) || allTransactions.length >= maxRecords;
             if (reachedEnd) break;
-            // Stop after two failed pages. Later pages are the same rate limit, and retrying them is what made the load slow.
             if (failedPages >= 2 && lengths.every(len => len < 0)) break;
-            await new Promise(resolve => setTimeout(resolve, 200));
           }
           return { failedPages, attemptedPages };
         };
@@ -387,69 +431,14 @@ export class WalletAPI {
         if (history.failedPages === history.attemptedPages && history.attemptedPages > 0 && Date.now() - historyStarted < 4000) {
           history = await loadHistory();
         }
-        allTransactions = allTransactions.slice(0, maxRecords);
       } catch (error) {
         return await this.fetchTopTokensOnlyFast(address);
       }
 
-      // Step 2: Extract unique token contracts
-      const tokenContracts = new Map();
-      allTransactions.forEach((tx: any) => {
-        if (tx.contractAddress) {
-          const addr = tx.contractAddress.toLowerCase();
-          const wl = ETHEREUM_TOKEN_WHITELIST[addr];
-          const symbol = wl ? wl.symbol : tx.tokenSymbol;
-          console.log(`🔍 TOKEN DEBUG: Processing contract ${addr} (${symbol})`);
-          tokenContracts.set(addr, {
-            address: tx.contractAddress,
-            symbol: symbol,
-            name: wl ? wl.name : tx.tokenName,
-            decimals: wl ? wl.decimals : (normalizeTokenDecimals(tx.tokenDecimal)),
-            logo: null
-          });
-        }
-      });
-
       console.log(`⚡ FAST-TOKENS: Found ${tokenContracts.size} unique token contracts`);
-      console.log(`📋 TOKEN DEBUG: Token contracts:`, Array.from(tokenContracts.keys()));
 
-      const tokens = Array.from(tokenContracts.values());
-      const { batchBalanceOf } = await import('../eth/multicall');
-      const balanceMap = await batchBalanceOf(address, tokens.map(t => ({ address: t.address, decimals: t.decimals })));
-
-      const withBalance = tokens.map(token => {
-        const balStr = balanceMap[token.address.toLowerCase()] || '0';
-        const balanceNum = parseFloat(balStr);
-        if (isNaN(balanceNum) || balanceNum <= 0) return null;
-        return { ...token, balanceNum };
-      }).filter(Boolean) as Array<{ address: string; symbol: string; name: string; decimals: number; balanceNum: number }>;
-
-      const needPricing = withBalance.map(t => t.address.toLowerCase());
-      let priceByAddr: Record<string, number> = {};
-      try {
-        priceByAddr = await priceCache.fetchTokenPricesByAddress(needPricing);
-      } catch {}
-
-      const validTokens = withBalance.map(t => {
-        const priceUSD = priceByAddr[t.address.toLowerCase()] || 0;
-        const valueUSD = priceUSD * t.balanceNum;
-        const priceInfo = priceCache.getPriceInfo(t.symbol, t.address);
-        return {
-          symbol: t.symbol,
-          name: t.name,
-          address: t.address,
-          decimals: t.decimals,
-          balance: t.balanceNum.toString(),
-          priceUSD,
-          valueUSD,
-          hasNoPriceData: priceUSD === 0,
-          verified: !!ETHEREUM_TOKEN_WHITELIST[t.address.toLowerCase()],
-          dataSource: 'multicall',
-          lastUpdated: Date.now(),
-          confidence: priceInfo?.confidence,
-          liquidityUSD: priceInfo?.liquidityUSD
-        };
-      }).filter((t: any) => parseFloat(t.balance) > 0);
+      // Balances are enough for the first holding list. Pricing happens once in getPortfolioTokens.
+      const validTokens = Array.from(heldTokens.values());
 
     console.log(`⚡ FAST-TOKENS: Found ${validTokens.length} tokens with positive balances`);
     console.log(`📋 TOKEN DEBUG: Final token list:`, validTokens.map(t => ({
@@ -604,11 +593,12 @@ export class WalletAPI {
     }
   }
 
-  static async getPortfolioTokens(address: string, forceRefresh: boolean = false): Promise<any[]> {
+  static async getPortfolioTokens(address: string, forceRefresh: boolean = false, onProgress?: (tokens: any[]) => void): Promise<any[]> {
     try {
       const addrKey = (address || '').toLowerCase();
       const cached = this.portfolioTokenCache.get(addrKey);
       if (!forceRefresh && cached && (Date.now() - cached.ts) < 30000) {
+        onProgress?.(cached.data);
         return cached.data;
       }
       if (forceRefresh && cached) {
@@ -629,7 +619,7 @@ export class WalletAPI {
 
         const debankP = this.getAllTokensDebank(address);
         const ethplorerP = this.getAllTokensEthplorer(address);
-        const fastP = this.getAllTokens(address);
+        const fastP = this.getAllTokens(address, onProgress);
         const zapperP = this.getAllTokensZapper(address);
         const covalentP = this.getAllTokensCovalent(address);
 
@@ -646,11 +636,11 @@ export class WalletAPI {
         };
 
         const initialResults = await Promise.allSettled([
-          withTimeout(debankP, 12000),
-          withTimeout(ethplorerP, 12000),
+          withTimeout(debankP, 4000),
+          withTimeout(ethplorerP, 4000),
           withTimeout(fastP, 160000),
-          withTimeout(zapperP, 12000),
-          withTimeout(covalentP, 12000)
+          withTimeout(zapperP, 4000),
+          withTimeout(covalentP, 4000)
         ]);
 
         let gotAny = false;
@@ -757,6 +747,7 @@ export class WalletAPI {
         if (historyTimedOut && result.length === 0) {
           throw new Error('Token history did not finish');
         }
+        if (result.length > 0) onProgress?.(result);
         return { tokens: result, complete: !historyTimedOut };
       })();
 
@@ -769,8 +760,8 @@ export class WalletAPI {
       this.inflightPortfolioTokenReq.set(addrKey, resultPromise);
 
       try {
-        // Wait for history discovery as well as the listing sources so the
-        // overview does not paint a partial holding list and fill it in later.
+        // The caller can paint holdings as soon as balances arrive. The returned
+        // list is still the merged result after history and pricing finish.
         return await resultPromise;
       } catch {
         return await this.getAllTokens(address);

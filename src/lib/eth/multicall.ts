@@ -77,7 +77,7 @@ export async function batchBalanceOf(wallet: string, contracts: Array<{ address:
   if (!contracts || contracts.length === 0) return {}
   const erc20Iface = new Interface(ERC20_ABI)
   const mcIface = new Interface(MULTICALL2_ABI)
-  const chunkSize = 30
+  const chunkSize = 80
   const out: Record<string, string> = {}
 
   for (let i = 0; i < contracts.length; i += chunkSize) {

@@ -646,7 +646,7 @@ export class WalletAPI {
         const initialResults = await Promise.allSettled([
           withTimeout(debankP, 12000),
           withTimeout(ethplorerP, 12000),
-          withTimeout(fastP, 100000),
+          withTimeout(fastP, 160000),
           withTimeout(zapperP, 12000),
           withTimeout(covalentP, 12000)
         ]);
@@ -752,6 +752,9 @@ export class WalletAPI {
         }
 
         const result = ethOnly.sort((a: any, b: any) => (b.valueUSD || 0) - (a.valueUSD || 0));
+        if (historyTimedOut && result.length === 0) {
+          throw new Error('Token history did not finish');
+        }
         return { tokens: result, complete: !historyTimedOut };
       })();
 

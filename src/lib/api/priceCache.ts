@@ -404,7 +404,7 @@ export class PriceCache {
 
     for (const addr of normalized) {
       const cached = this.prices.get(addr);
-      if (cached && this.isPriceValid(cached)) {
+      if (cached && this.isPriceValid(cached) && (cached.liquidityUSD || 0) > 0) {
         result[addr] = cached.priceUSD;
       } else {
         missing.push(addr);

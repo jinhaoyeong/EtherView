@@ -376,8 +376,8 @@ export class WalletAPI {
             failedPages += lengths.filter(len => len < 0).length;
             const reachedEnd = lengths.some(len => len > -1 && len < offset) || allTransactions.length >= maxRecords;
             if (reachedEnd) break;
-            // A rate-limited page is retried on the next pass instead of ending discovery.
-            if (lengths.every(len => len < 0)) await new Promise(resolve => setTimeout(resolve, 2500));
+            // Stop after two failed pages. Later pages are the same rate limit, and retrying them is what made the load slow.
+            if (failedPages >= 2 && lengths.every(len => len < 0)) break;
             await new Promise(resolve => setTimeout(resolve, 200));
           }
           return { failedPages, attemptedPages };
